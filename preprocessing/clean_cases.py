@@ -35,6 +35,15 @@ BOILERPLATE = re.compile(r"possible ineligibility for future visas or other immi
                          re.I)
 OCR_TEXT_FIXES = [(re.compile(r"\bofthe\b"), "of the"), (re.compile(r"\bANAL\s?YS[rI]S\b"), "ANALYSIS"),
                   (re.compile(r"\bburden ofproof\b"), "burden of proof"), (re.compile(r"\(b\)\s*\(6\)"), "")]
+# AAO PDF text layer has "users" for "USCIS"; keep real uses ("end users", "number of users")
+USERS = re.compile(r"\busers\b")
+REAL_USERS = re.compile(r"(?:\bend[\s-]|\b(?:unique|few|potential|eventual|SME|customers,|companies,|alert\[ed\])\s+"
+                        r"|\b(?:thousands|number)\s+of\s+)$")
+
+
+def fix_users(text: str) -> str:
+    return USERS.sub(lambda m: m.group(0) if REAL_USERS.search(text[max(0, m.start() - 30):m.start()]) else "USCIS",
+                     text)
 
 
 def fix_ocr(text: str) -> str:
@@ -77,7 +86,7 @@ def pdf_blocks(path: Path) -> tuple[list[dict], str]:
             if pno >= len(pages) - 2 and BOILERPLATE.search(text):
                 continue  # standard closing notice
             avg = sum(span_sizes) / len(span_sizes)
-            blocks.append({"text": fix_ocr(text), "page": pno + 1, "footnote": avg < body_size - 1.0,
+            blocks.append({"text": fix_users(fix_ocr(text)), "page": pno + 1, "footnote": avg < body_size - 1.0,
                            "lines": len(lines)})
     return blocks, first_page_text
 

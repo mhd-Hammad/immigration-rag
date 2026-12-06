@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "preprocessing"))
 from citations import find_citations, learn_precedent_names, pm_volume_map  # noqa: E402
 from linking import LawIndex  # noqa: E402
+from terms import build_keywords, legal_terms  # noqa: E402
 
 LAWS = ROOT / "data/processed/laws/laws.jsonl"
 CASES = ROOT / "data/processed/cases/cases.jsonl"
@@ -172,7 +173,10 @@ def case_chunks(cases: list[dict]) -> list[dict]:
                 "categories": s["categories"], "forms": s["forms"], "procedure": s["procedure"],
                 "outcome": s["outcome"], "decision_year": s["decision_year"], "decision_date": s["decision_date"],
                 "cites_ids": list(dict.fromkeys(ids)), "cite_targets": list(dict.fromkeys(targets)),
-                "keywords": s["keywords"], "url": s["url"],
+                # keywords for this window only, not the whole section
+                "keywords": build_keywords(s["title"], None, s["categories"], s["forms"], legal_terms(w),
+                                           list(dict.fromkeys(c.label for c in cites if c.rule_id))),
+                "url": s["url"],
                 "text": f"{header}\n\n{w}", "words": words(w),
             })
     return out
