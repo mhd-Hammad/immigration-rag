@@ -62,7 +62,11 @@ docs/
   preprocessing_log.md    measured results of each data step
 ingestion/                download scripts
 preprocessing/            cleaning, citation reading, linking
+chunking/                 parent-child chunks (build_chunks.py) and parent context lookup (context.py)
 ```
+
+Chunks are written to `data/chunks/` (not in git; rebuild with `python chunking/build_chunks.py`):
+laws 4,862 chunks (one per clause, long clauses split), cases 5,563 chunks (250–400 word windows inside one section).
 
 ## Rebuilding the processed data
 
