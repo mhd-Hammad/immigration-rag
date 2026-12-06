@@ -27,6 +27,7 @@ data/processed/reports/
 # --- Docs: only the pipeline diagram is shared for now --------------------
 docs/*
 !docs/data_pipeline.drawio
+!docs/data_pipeline.png
 
 # Future stages: chunks, embeddings, local vector DB / database files (large, rebuildable).
 data/chunks/

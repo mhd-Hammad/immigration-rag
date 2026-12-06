@@ -2,6 +2,12 @@
 
 A retrieval-augmented generation (RAG) assistant for a US immigration firm.
 
+## Data workflow
+
+![Data workflow](docs/data_pipeline.png)
+
+Editable source: [`docs/data_pipeline.drawio`](docs/data_pipeline.drawio)
+
 ## Domain (locked)
 
 **Employment-based immigration.** Nothing outside this domain is in scope.
@@ -75,7 +81,7 @@ citations to law records). Install dependencies with `pip install -r requirement
 
 ## Processing status
 
-- Pipeline diagram with the problems solved at each step: `docs/data_pipeline.drawio` (open with the Draw.io Integration extension or app.diagrams.net)
+- Pipeline diagram with the problems solved at each step: `docs/data_pipeline.png` (editable source `docs/data_pipeline.drawio`)
 - Processed data format (contract for laws and cases): [`docs/data_format.md`](docs/data_format.md)
 - Measured results of every data step (downloads, duplicates, text checks, citation reader, term list, cleaned laws, link coverage, bugs fixed): [`docs/preprocessing_log.md`](docs/preprocessing_log.md)
 - Laws cleaned: `data/processed/laws/laws.jsonl`, 4,672 records. AAO law citations linked to a law record: 97.9%; court opinions: 90.9%.
