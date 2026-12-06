@@ -95,9 +95,8 @@ def law_chunks(laws: list[dict]) -> list[dict]:
         body = r["text"].split("\n\n", 1)[-1] if r["text"].startswith("## ") else r["text"]
         if re.fullmatch(r"\s*(?:\([0-9A-Za-z]{1,6}\)(?:-\([0-9A-Za-z]{1,6}\))?\s*)?\[Reserved\]\.?\s*", body):
             continue  # placeholder with no content
-        parts = r["rule_id"].split(":")
-        parent_id = ":".join(parts[:-1]) if len(parts) > (4 if parts[0] == "pm" else 3) else None
         parent = nearest_record(r["rule_id"])
+        parent_id = parent["rule_id"] if parent else None  # nearest record above that has text
         header = f"{r['label']} — {' › '.join(r['heading_path'][-HEADER_LEVELS:])}"
         if words(body) <= LAW_MAX:
             pieces = [body]

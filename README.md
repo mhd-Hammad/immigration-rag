@@ -62,7 +62,7 @@ docs/
   preprocessing_log.md    measured results of each data step
 ingestion/                download scripts
 preprocessing/            cleaning, citation reading, linking
-chunking/                 parent-child chunks (build_chunks.py) and parent context lookup (context.py)
+chunking/                 parent-child chunks (build_chunks.py); each child stores its parent_id
 ```
 
 Chunks are written to `data/chunks/` (not in git; rebuild with `python chunking/build_chunks.py`):
