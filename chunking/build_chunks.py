@@ -16,6 +16,7 @@ from terms import build_keywords, legal_terms  # noqa: E402
 
 LAWS = ROOT / "data/processed/laws/laws.jsonl"
 CASES = ROOT / "data/processed/cases/cases.jsonl"
+VERSIONS = ROOT / "data/processed/map/versions.json"   # from preprocessing/version_map.py
 OUT = ROOT / "data/chunks"
 
 LAW_MAX = 400          # split law clauses longer than this (words)
@@ -133,6 +134,7 @@ def case_chunks(cases: list[dict]) -> list[dict]:
     doc_text = {k: "\n".join(s["text"] for s in v) for k, v in by_doc.items()}
     names = learn_precedent_names(doc_text.values())
     vols = {k: pm_volume_map(t) for k, t in doc_text.items()}
+    version_notes = json.loads(VERSIONS.read_text(encoding="utf-8")) if VERSIONS.exists() else {}
 
     out = []
     for s in cases:
@@ -166,13 +168,18 @@ def case_chunks(cases: list[dict]) -> list[dict]:
                     t = index.resolve(c.rule_id).target
                 if t:
                     targets.append(t)
+            # Clauses this window cites whose text changed (or moved) after the decision
+            vnotes = [n for n in version_notes.get(s["case_id"], []) if n["clause"] in ids]
+            targets += [n["current_id"] for n in vnotes if n["status"] == "renumbered"]
             out.append({
                 "chunk_id": f"{s['section_id']}~{i}", "case_id": s["case_id"], "parent_id": s["section_id"],
                 "section": s["section"], "piece": i, "pieces": len(windows),
-                "title": s["title"], "source": s["source"], "authority": s["authority"], "court": s["court"],
+                "title": s["title"], "citation": s["citation"], "source": s["source"], "authority": s["authority"],
+                "court": s["court"],
                 "categories": s["categories"], "forms": s["forms"], "procedure": s["procedure"],
                 "outcome": s["outcome"], "decision_year": s["decision_year"], "decision_date": s["decision_date"],
                 "cites_ids": list(dict.fromkeys(ids)), "cite_targets": list(dict.fromkeys(targets)),
+                "version_notes": vnotes,
                 # keywords for this window only, not the whole section
                 "keywords": build_keywords(s["title"], None, s["categories"], s["forms"], legal_terms(w),
                                            list(dict.fromkeys(c.label for c in cites if c.rule_id))),

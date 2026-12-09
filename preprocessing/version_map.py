@@ -2,7 +2,8 @@
 
 For each 8/20 CFR citation in a pre-2026 case: fetch the section as of the decision date
 (eCFR history from 2017, govinfo annual CFR 1996-2016), find the cited paragraph in that old text,
-and match it by content to today's paragraphs. Writes the runtime map used by search.
+and match it by content to today's paragraphs. Writes per-case notes; build_chunks.py copies them
+onto the case chunks, so search reads them from Qdrant.
 """
 
 from __future__ import annotations
@@ -20,7 +21,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "preprocessing"))
 from clean_regulations import parse_section  # noqa: E402
 
-LINKS = ROOT / "data/processed/map/links.jsonl"
 CASES = ROOT / "data/processed/cases/cases.jsonl"
 LAWS = ROOT / "data/processed/laws/laws.jsonl"
 CACHE = ROOT / "data/raw/cfr_history"
@@ -150,10 +150,16 @@ def main() -> None:
         s = json.loads(l)
         dates.setdefault(s["case_id"], s["decision_date"])
     in_laws = {json.loads(l)["rule_id"] for l in LAWS.open(encoding="utf-8")}
-    links = [json.loads(l) for l in LINKS.open(encoding="utf-8")]
-    todo = [l for l in links if l["kind"] == "cfr" and l["rule_id"] and (dates.get(l["case_id"]) or "9999") < "2026"
-            and l["rule_id"].split(":")[1] in ("8", "20")]
-    print(f"pre-2026 CFR citations to check: {len(todo)}")
+    todo, seen = [], set()
+    for l in CASES.open(encoding="utf-8"):  # each (case, cited regulation clause) once
+        s = json.loads(l)
+        if not s["decision_date"] or s["decision_date"] >= "2026":
+            continue
+        for rid in s["cites_ids"]:
+            if rid.startswith(("cfr:8:", "cfr:20:")) and (s["case_id"], rid) not in seen:
+                seen.add((s["case_id"], rid))
+                todo.append({"case_id": s["case_id"], "rule_id": rid})
+    print(f"pre-2026 (case, CFR clause) pairs to check: {len(todo)}")
 
     current_xml = {t: (ROOT / f"data/raw/ecfr/ECFR-title{t}.xml").read_text(encoding="utf-8") for t in (8, 20)}
     cur_cache: dict[tuple[int, str], dict[str, list[str]]] = {}
@@ -175,8 +181,8 @@ def main() -> None:
             old_cache[key] = {r["rule_id"]: norm(r) for r in parse_section(title, sec, xml, "2026-01-01", True)} if xml else None
             unit_cache[key] = units(old_cache[key]) if old_cache[key] else {}
         old = old_cache[key]
-        row = {"case_id": l["case_id"], "section_id": l["section_id"], "cited": l["rule_id"], "label": l["label"],
-               "decision_date": date, "source": source, "version": version, "linked_to": l["target"]}
+        row = {"case_id": l["case_id"], "cited": l["rule_id"], "decision_date": date, "source": source,
+               "version": version}
         cited = l["rule_id"]
         if old is None:
             row.update(status="no history" if source == "none" else "fetch failed")
@@ -210,26 +216,22 @@ def main() -> None:
         if i % 50 == 0:
             print(f"  {i}/{len(todo)}")
 
-    # Runtime map: today's clause -> old ids that meant it, with date range and cases
-    renum: dict[str, dict[str, dict]] = {}
-    changed: dict[str, dict] = {}
+    # Per case: clauses it cites whose text has changed or moved since the decision.
+    # build_chunks.py copies these onto the case chunks (version_notes; renumbered ids go into cite_targets).
+    notes: dict[str, list[dict]] = {}
     for r in checks:
-        if r["status"] == "renumbered":
-            e = renum.setdefault(r["current_id"], {}).setdefault(r["cited"], {"from": r["decision_date"], "to": r["decision_date"], "case_ids": []})
-        elif r["status"] in ("changed", "removed"):
-            e = changed.setdefault(r["cited"], {"from": r["decision_date"], "to": r["decision_date"], "case_ids": []})
-        else:
+        if r["status"] not in ("changed", "removed", "renumbered"):
             continue
-        e["from"], e["to"] = min(e["from"], r["decision_date"]), max(e["to"], r["decision_date"])
-        if r["case_id"] not in e["case_ids"]:
-            e["case_ids"].append(r["case_id"])
-    out = {"renumbered": {k: [{"old_id": o, **v} for o, v in d.items()] for k, d in renum.items()},
-           "changed": changed}
-    OUT_MAP.write_text(json.dumps(out, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        as_of = r["version"] if r["source"] == "ecfr" else f"{r['version']} annual edition"
+        n = {"clause": r["cited"], "status": r["status"], "text_as_of": as_of}
+        if r["status"] == "renumbered":
+            n["current_id"] = r["current_id"]
+        notes.setdefault(r["case_id"], []).append(n)
+    OUT_MAP.write_text(json.dumps(notes, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 
     from collections import Counter
     print("status:", Counter(r["status"] for r in checks).most_common())
-    print(f"renumbered clauses: {len(out['renumbered'])} | changed/removed: {len(changed)}")
+    print(f"cases with notes: {len(notes)} | clauses: {len({n['clause'] for v in notes.values() for n in v})}")
     print(f"-> {OUT_MAP.relative_to(ROOT)}")
 
 
