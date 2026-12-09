@@ -11,3 +11,5 @@ langchain-core
 langchain-community
 langchain-qdrant
 langchain-huggingface
+langchain-aws
+langgraph
