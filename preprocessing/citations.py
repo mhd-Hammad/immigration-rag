@@ -85,6 +85,10 @@ def _fix_token(tok: str, expected: str) -> str:
 
 def _parse_tail(tail: str, scheme: str) -> list[str]:
     toks = re.findall(r"\(\s*([0-9A-Za-z]{1,6})\s*\)", tail)
+    for i, t in enumerate(toks):  # "8 C.F.R. § 204.5(h)(3) (2006)": a year is the edition, not a paragraph
+        if re.fullmatch(r"(?:19|20)\d\d", t):
+            toks = toks[:i]
+            break
     levels = LEVELS.get(scheme, [])
     return [_fix_token(t, levels[i] if i < len(levels) else "") for i, t in enumerate(toks)]
 
