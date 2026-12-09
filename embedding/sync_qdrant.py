@@ -1,7 +1,7 @@
-"""Update Qdrant in place from the chunk files: data fields, BM25 vectors, filter indexes.
+"""Sync Qdrant with the chunk files: data fields, BM25 vectors, filter indexes; add new / delete removed chunks.
 
-Dense vectors are kept (chunk text unchanged), so no GPU run is needed.
-Needs QDRANT_URL and QDRANT_API_KEY in .env. Run: python -X utf8 embedding/update_payload.py
+Dense vectors of existing chunks are kept (no GPU needed). New chunks get theirs from fill_dense() on Colab.
+Needs QDRANT_URL and QDRANT_API_KEY in .env. Run: python -X utf8 embedding/sync_qdrant.py
 """
 
 from __future__ import annotations
@@ -43,9 +43,22 @@ def main() -> None:
     client = QdrantClient(url=os.environ["QDRANT_URL"], api_key=os.environ["QDRANT_API_KEY"], timeout=120)
     for name, file in CHUNKS.items():
         chunks = [json.loads(l) for l in file.open(encoding="utf-8") if l.strip()]
-        have = client.count(name, exact=True).count
-        if have != len(chunks):
-            raise SystemExit(f"{name}: Qdrant has {have} points, chunk file has {len(chunks)}; re-run embed.ipynb instead")
+        want = {str(uuid.uuid5(uuid.NAMESPACE_URL, c["chunk_id"])) for c in chunks}
+        have, offset = set(), None
+        while True:  # all point ids currently in Qdrant
+            pts, offset = client.scroll(name, limit=1000, offset=offset, with_payload=False)
+            have |= {str(p.id) for p in pts}
+            if offset is None:
+                break
+        new = [c for c in chunks if str(uuid.uuid5(uuid.NAMESPACE_URL, c["chunk_id"])) not in have]
+        if new:  # new chunks get BM25 and data now; their dense vector is filled on a GPU (fill_dense() on Colab)
+            client.upsert(name, [models.PointStruct(id=str(uuid.uuid5(uuid.NAMESPACE_URL, c["chunk_id"])),
+                                                    vector={"bm25": models.SparseVector(indices=[], values=[])},
+                                                    payload={}) for c in new])
+            print(f"{name}: added {len(new)} new chunks; run fill_dense() on Colab to give them dense vectors")
+        if have - want:  # chunks removed from the data (e.g. a duplicate decision)
+            client.delete(name, points_selector=models.PointIdsList(points=list(have - want)))
+            print(f"{name}: deleted {len(have - want)} points no longer in the chunk file")
         texts = [c["keywords"] + "\n" + c["text"] for c in chunks]
         avg = sum(len(tokens(t)) for t in texts) / len(texts)
         for start in range(0, len(chunks), BATCH):
@@ -73,3 +86,18 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def fill_dense(client: QdrantClient, dense, name: str = "cases") -> int:
+    """On Colab (GPU): embed points that have no dense vector yet, from their page_content in Qdrant."""
+    missing, offset = [], None
+    flt = models.Filter(must_not=[models.HasVectorCondition(has_vector="dense")])
+    while True:
+        pts, offset = client.scroll(name, scroll_filter=flt, limit=256, offset=offset, with_payload=True)
+        missing += pts
+        if offset is None:
+            break
+    if missing:
+        vecs = dense.embed_documents([p.payload["page_content"] for p in missing])
+        client.update_vectors(name, [models.PointVectors(id=p.id, vector={"dense": v}) for p, v in zip(missing, vecs)])
+    return len(missing)
