@@ -29,6 +29,14 @@ def words(t: str) -> int:
     return len(t.split())
 
 
+def path(rid: str) -> list[str]:
+    """The id and every level above it: cfr:8:214.2:h:4 -> [cfr:8:214.2, cfr:8:214.2:h, cfr:8:214.2:h:4].
+    Lets Qdrant match 'this clause or anything under it' with one filter."""
+    p = rid.split(":")
+    base = 3 if p[0] == "cfr" else 2   # section level: cfr:8:214.2 / ina:203 / pm:6
+    return [":".join(p[:i]) for i in range(min(base, len(p)), len(p) + 1)]
+
+
 def read(path: Path) -> list[dict]:
     return [json.loads(l) for l in path.open(encoding="utf-8") if l.strip()]
 
@@ -112,7 +120,8 @@ def law_chunks(laws: list[dict]) -> list[dict]:
             pieces += ["\n\n".join(cur)] if cur else []
         for i, piece in enumerate(pieces):
             out.append({
-                "chunk_id": f"{r['rule_id']}#{i}", "rule_id": r["rule_id"], "parent_id": parent_id,
+                "chunk_id": f"{r['rule_id']}#{i}", "rule_id": r["rule_id"], "path": path(r["rule_id"]),
+                "parent_id": parent_id,
                 "piece": i, "pieces": len(pieces),
                 "label": r["label"], "heading_path": r["heading_path"], "source": r["source"],
                 "authority": r["authority"], "categories": r["categories"], "forms": r["forms"],
@@ -179,6 +188,7 @@ def case_chunks(cases: list[dict]) -> list[dict]:
                 "categories": s["categories"], "forms": s["forms"], "procedure": s["procedure"],
                 "outcome": s["outcome"], "decision_year": s["decision_year"], "decision_date": s["decision_date"],
                 "cites_ids": list(dict.fromkeys(ids)), "cite_targets": list(dict.fromkeys(targets)),
+                "cite_paths": list(dict.fromkeys(x for t in targets for x in path(t))),
                 "version_notes": vnotes,
                 # keywords for this window only, not the whole section
                 "keywords": build_keywords(s["title"], None, s["categories"], s["forms"], legal_terms(w),
