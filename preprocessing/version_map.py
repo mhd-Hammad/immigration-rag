@@ -24,7 +24,6 @@ LINKS = ROOT / "data/processed/map/links.jsonl"
 CASES = ROOT / "data/processed/cases/cases.jsonl"
 LAWS = ROOT / "data/processed/laws/laws.jsonl"
 CACHE = ROOT / "data/raw/cfr_history"
-OUT_CHECKS = ROOT / "data/processed/map/version_checks.jsonl"
 OUT_MAP = ROOT / "data/processed/map/versions.json"
 
 ECFR_START = "2017-01-03"   # first date eCFR history can return
@@ -211,8 +210,6 @@ def main() -> None:
         if i % 50 == 0:
             print(f"  {i}/{len(todo)}")
 
-    OUT_CHECKS.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in checks), encoding="utf-8")
-
     # Runtime map: today's clause -> old ids that meant it, with date range and cases
     renum: dict[str, dict[str, dict]] = {}
     changed: dict[str, dict] = {}
@@ -233,7 +230,7 @@ def main() -> None:
     from collections import Counter
     print("status:", Counter(r["status"] for r in checks).most_common())
     print(f"renumbered clauses: {len(out['renumbered'])} | changed/removed: {len(changed)}")
-    print(f"-> {OUT_CHECKS.relative_to(ROOT)}, {OUT_MAP.relative_to(ROOT)}")
+    print(f"-> {OUT_MAP.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":
