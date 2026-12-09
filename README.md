@@ -49,12 +49,11 @@ Visa Bulletin, DOL guidance, form instruction PDFs, fees, and the SQL router are
 
 ```
 data/raw/                 downloads, untouched (Policy Manual HTML, eCFR XML, US Code XML, AAO PDFs, precedents, CourtListener JSON)
-data/processed/
+data/processed/           pipeline outputs, not in git (the app reads Qdrant only)
   manifests/              one row per unique document after duplicate removal
   laws/laws.jsonl         4,672 law records (built from statute/regulations/policy_manual.jsonl)
-  cases/cases.jsonl       1,562 case sections from 481 documents
-  map/links.jsonl         10,646 case citations resolved to law records or precedents
-  map/usc8_to_ina.json    8 U.S.C. section -> INA section
+  cases/cases.jsonl       1,562 case sections from 481 documents, each with a citation line
+  map/versions.json       cited clauses whose text changed after the decision (from version_map.py)
   reports/dedupe_report.json   duplicates removed and files excluded (read by the case cleaner)
 docs/
   data_pipeline.drawio    pipeline diagram with the problems solved at each step (open with draw.io)
@@ -77,7 +76,10 @@ Run from the project root with the virtual environment's Python:
 | Downloads | `ingestion/scrape_policy_manual.py`, `download_statute_regs.py`, `list_aao_decisions.py`, `download_aao_sample.py`, `download_precedents.py`, `fetch_cited_precedents.py`, `download_courtlistener.py` (needs `COURTLISTENER_TOKEN` in `.env`) |
 | Duplicates | `preprocessing/dedupe.py` |
 | Laws | `clean_policy_manual.py`, `clean_regulations.py`, `clean_statute.py`, then `build_laws.py` |
-| Cases and links | `clean_cases.py` |
+| Cases | `clean_cases.py` |
+| Version check of old citations | `version_map.py` (eCFR history from 2017, govinfo annual CFR 1996–2016) |
+| Chunks | `chunking/build_chunks.py` |
+| Embed and load Qdrant | `embedding/embed.ipynb` on Colab (reads the chunk files from Google Drive) |
 
 Shared modules used by the cleaners: `citations.py` (reads citations into standard IDs), `terms.py`
 (categories, forms, keywords), `internal_refs.py` (cross-references inside laws), `linking.py` (matches case
@@ -88,9 +90,10 @@ citations to law records). Install dependencies with `pip install -r requirement
 - Pipeline diagram with the problems solved at each step: `docs/data_pipeline.png` (editable source `docs/data_pipeline.drawio`)
 - Processed data format (contract for laws and cases): [`docs/data_format.md`](docs/data_format.md)
 - Measured results of every data step (downloads, duplicates, text checks, citation reader, term list, cleaned laws, link coverage, bugs fixed): [`docs/preprocessing_log.md`](docs/preprocessing_log.md)
-- Laws cleaned: `data/processed/laws/laws.jsonl`, 4,672 records. AAO law citations linked to a law record: 97.9%; court opinions: 90.9%.
-- Cases cleaned: `data/processed/cases/cases.jsonl`, 481 documents in 1,562 sections. Case → law links: `data/processed/map/links.jsonl` (regulations 96.3%, INA 95.5%, Policy Manual 100% linked).
-- Next: chunking (parent-child) and embedding.
+- Laws cleaned: 4,672 records. AAO law citations linked to a law record: 97.9%; court opinions: 90.9%.
+- Cases cleaned: 481 documents in 1,562 sections (regulations 96.3%, INA 95.5%, Policy Manual 100% of citations linked).
+- Version check: 441 (case, regulation clause) pairs from pre-2026 decisions; 17 clauses changed or removed since, none renumbered. Notes stored on 82 case chunks.
+- Chunked and embedded into Qdrant Cloud (`laws`, `cases`). Next: retrieval with LangChain.
 
 ## Disclaimer
 This project provides general information, not legal advice.
