@@ -14,7 +14,7 @@ from qdrant_client import models
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "preprocessing"))
-from citations import find_citations  # noqa: E402
+from citations import LEVELS, find_citations  # noqa: E402
 from terms import categories  # noqa: E402
 
 TOP_LAWS, TOP_CASES = 3, 4
@@ -26,6 +26,7 @@ MIN_SCORE = 0.9        # coverage check; reranker scores good matches ~1.0 (off-
 RESTATING = {"LAW", "LEGAL FRAMEWORK", "LEGAL STANDARD", "LEGAL STANDARDS", "STATUTORY FRAMEWORK", "INTRODUCTION"}
 RESTATING_PENALTY = 0.05  # these sections mostly repeat the law text the laws already give
 MORE_RELATED = 5
+UNIT_WORDS = 500       # a clause with all its sub-clauses up to this size is sent whole
 
 WEIGHT = {"precedent": "Binding precedent", "adopted": "Binding on USCIS (adopted decision)",
           "non-precedent": "Not binding (AAO non-precedent)", "district": "Federal district court",
@@ -60,6 +61,31 @@ def id_label(rid: str) -> str:
     if p[0] == "ina" and len(p) >= 2:
         return f"INA {p[1]}" + "".join(f"({x})" for x in p[2:])
     return rid
+
+
+ROMAN_VAL = {"i": 1, "v": 5, "x": 10, "l": 50}
+BASE = {"cfr": 3, "ina": 2, "pm": 4}  # parts before the first paragraph level
+
+
+def roman(x: str) -> int:
+    v = [ROMAN_VAL.get(c, 0) for c in x.lower()]
+    return sum(-a if i + 1 < len(v) and a < v[i + 1] else a for i, a in enumerate(v))
+
+
+def order_key(rid: str) -> list[int]:
+    """Document order of rule_ids, using the level pattern of each source: (h)(2) < (h)(10), (iv) < (v)."""
+    p = rid.split(":")
+    levels = LEVELS.get(p[0], [])
+    key = []
+    for i, x in enumerate(p[BASE.get(p[0], 2):]):
+        kind = levels[i] if i < len(levels) else ""
+        if x.isdigit():
+            key.append(int(x))
+        elif kind.lower() == "roman":
+            key.append(roman(x))
+        else:  # letters: a..z, then aa
+            key.append((ord(x[0].lower()) - 96) + 26 * (len(x) - 1))
+    return key
 
 
 def body(text: str) -> str:
@@ -131,17 +157,51 @@ class Search:
             laws.append(dict(it, cited=False))
         return {"laws": laws}
 
+    def below(self, rid: str) -> list[dict]:
+        """All sub-clause chunks under rid, in document order."""
+        kids = [r for r in self.scroll("laws", [any_of("path", [rid])], limit=400) if r["rule_id"] != rid]
+        return sorted(kids, key=lambda r: (order_key(r["rule_id"]), r["piece"]))
+
     def add_parents(self, state: State) -> State:
         q = state["question"]
-        for law in state["laws"]:
+        laws = state["laws"]
+        for law in laws:
             above = path(law["rule_id"])[:-1]
             recs = {r["rule_id"]: r for r in self.scroll("laws", [any_of("rule_id", above)]) if r["piece"] == 0}
             law["parents"] = [recs[a] for a in reversed(above) if a in recs][:2]   # nearest first
-            law["subclauses"] = []
-            if not law["parents"]:  # no parent: its 2 sub-clauses that best match the question
-                kids = self.hybrid(self.laws_store, q, 2, models.Filter(must=[one_of("parent_id", law["rule_id"])]))
-                law["subclauses"] = [k for k in kids if k["rule_id"] != law["rule_id"]][:2]
-        return {"laws": state["laws"]}
+
+        # Siblings (e.g. (A)(2) and (A)(3)) share a small parent: send that parent's whole clause once instead
+        merged, groups = [], {}
+        for law in laws:
+            if law["parents"]:
+                groups.setdefault(law["parents"][0]["rule_id"], []).append(law)
+        for pid, group in groups.items():
+            if len(group) < 2:
+                continue
+            p = group[0]["parents"][0]
+            kids = self.below(pid)
+            if sum(k["words"] for k in kids) + p["words"] <= UNIT_WORDS:
+                unit = dict(p, score=max(l["score"] for l in group), cited=any(l["cited"] for l in group),
+                            parents=group[0]["parents"][1:], subclauses=kids)
+                merged.append((group, unit))
+        for group, unit in merged:
+            i = laws.index(group[0])
+            laws[i] = unit
+            for l in group[1:]:
+                laws.remove(l)
+
+        for law in laws:
+            if "subclauses" in law:
+                continue  # merged unit already has its sub-clauses
+            kids = self.below(law["rule_id"])
+            if kids and sum(k["words"] for k in kids) + law["words"] <= UNIT_WORDS:
+                law["subclauses"] = kids  # e.g. a lead-in "...one of the following criteria:" with its criteria
+            elif kids and not law["parents"]:  # large and no parent: its 2 sub-clauses that best match
+                hits = self.hybrid(self.laws_store, q, 2, models.Filter(must=[one_of("parent_id", law["rule_id"])]))
+                law["subclauses"] = [k for k in hits if k["rule_id"] != law["rule_id"]][:2]
+            else:
+                law["subclauses"] = []
+        return {"laws": laws}
 
     def search_cases(self, state: State) -> State:
         q, laws = state["question"], state["laws"]
