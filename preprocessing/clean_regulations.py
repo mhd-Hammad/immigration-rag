@@ -163,14 +163,14 @@ def wanted_sections(title: int, xml: str) -> list[tuple[str, str]]:
     return keep
 
 
-def parse_section(title: int, sec: str, xml: str, current_as_of: str) -> list[dict]:
+def parse_section(title: int, sec: str, xml: str, current_as_of: str, all_paras: bool = False) -> list[dict]:
     start = xml.find(f'<DIV8 N="§ {sec}"')
     body = xml[start: xml.find("</DIV8>", start)]
     head = clean_text(re.search(r"<HEAD>(.*?)</HEAD>", body, re.S).group(1))
     head = re.sub(rf"^§\s*{re.escape(sec)}\s*", "", head)
     history = amendment_history(body)
     last_amended = history[-1]["date"] if history else ""
-    keep_paras = SELECTION[8].get(sec) if title == 8 else None
+    keep_paras = SELECTION[8].get(sec) if title == 8 and not all_paras else None
 
     # Collect paragraph blocks (P and tables) in order.
     blocks = re.findall(r"(<P>.*?</P>|<GPOTABLE.*?</GPOTABLE>|<TABLE.*?</TABLE>)", body, re.S)
