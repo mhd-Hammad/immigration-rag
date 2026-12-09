@@ -1,0 +1,258 @@
+"""Search steps (future LangGraph nodes). Each takes the state dict and returns the keys it adds.
+
+Flow: read_citations -> search_laws -> add_parents -> search_cases -> coverage_check -> format_sources
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+from typing import Any, TypedDict
+
+from qdrant_client import models
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "preprocessing"))
+from citations import find_citations  # noqa: E402
+from terms import categories  # noqa: E402
+
+TOP_LAWS, TOP_CASES = 3, 4
+LAW_POOL = 30          # hybrid candidates sent to the reranker
+CASE_POOL = 20         # per law, and for the direct case search
+MAX_PER_DECISION = 2
+PRECEDENT_EDGE = 0.05  # precedent/adopted win when within this reranker score
+MIN_SCORE = 0.3        # coverage check; to be tuned on the test set
+MORE_RELATED = 5
+
+WEIGHT = {"precedent": "Binding precedent", "adopted": "Binding on USCIS (adopted decision)",
+          "non-precedent": "Not binding (AAO non-precedent)", "district": "Federal district court",
+          "circuit": "Federal court of appeals", "supreme": "U.S. Supreme Court"}
+
+
+class State(TypedDict, total=False):
+    question: str
+    categories: list[str]
+    cited: list[str]          # law rule_ids named in the question
+    laws: list[dict]
+    cases: list[dict]
+    more_cases: list[dict]
+    covered: bool
+    best_score: float
+    sources: str              # text block for the prompt
+    cards: dict               # related laws / cases for the UI
+
+
+def path(rid: str) -> list[str]:
+    """rule_id and every level above it (same rule as chunking/build_chunks.py)."""
+    p = rid.split(":")
+    base = 3 if p[0] == "cfr" else 2
+    return [":".join(p[:i]) for i in range(min(base, len(p)), len(p) + 1)]
+
+
+def id_label(rid: str) -> str:
+    """cfr:8:214.2:h:2:i:B -> 8 CFR 214.2(h)(2)(i)(B); ina:203:b -> INA 203(b)."""
+    p = rid.split(":")
+    if p[0] == "cfr" and len(p) >= 3:
+        return f"{p[1]} CFR {p[2]}" + "".join(f"({x})" for x in p[3:])
+    if p[0] == "ina" and len(p) >= 2:
+        return f"INA {p[1]}" + "".join(f"({x})" for x in p[2:])
+    return rid
+
+
+def body(text: str) -> str:
+    """Chunk text without its header line."""
+    return text.split("\n\n", 1)[-1]
+
+
+def any_of(key: str, values: list[str]) -> models.FieldCondition:
+    return models.FieldCondition(key=f"metadata.{key}", match=models.MatchAny(any=values))
+
+
+def one_of(key: str, value: Any) -> models.FieldCondition:
+    return models.FieldCondition(key=f"metadata.{key}", match=models.MatchValue(value=value))
+
+
+class Search:
+    """Holds the LangChain parts; its methods are the nodes."""
+
+    def __init__(self, client, laws_store, cases_store, reranker):
+        self.client, self.laws_store, self.cases_store, self.reranker = client, laws_store, cases_store, reranker
+
+    # --- helpers ---
+    def scroll(self, name: str, must: list, limit: int = 256) -> list[dict]:
+        pts, _ = self.client.scroll(name, scroll_filter=models.Filter(must=must), limit=limit, with_payload=True)
+        return [{"text": p.payload["page_content"], **p.payload["metadata"]} for p in pts]
+
+    def hybrid(self, store, q: str, k: int, flt: models.Filter | None) -> list[dict]:
+        return [{"text": d.page_content, **d.metadata} for d, _ in store.similarity_search_with_score(q, k=k, filter=flt)]
+
+    def rerank(self, q: str, items: list[dict]) -> list[dict]:
+        for it, s in zip(items, self.reranker.score([(q, it["text"]) for it in items])):
+            it["score"] = s
+        return sorted(items, key=lambda x: -x["score"])
+
+    @staticmethod
+    def category_filter(cats: list[str]) -> models.Filter | None:
+        if not cats:
+            return None  # keep chunks of that category, and general ones with none
+        return models.Filter(should=[any_of("categories", cats),
+                                     models.IsEmptyCondition(is_empty=models.PayloadField(key="metadata.categories"))])
+
+    # --- nodes ---
+    def read_citations(self, state: State) -> State:
+        q = state["question"]
+        cited = []
+        for c in find_citations(q):
+            if not c.rule_id or c.kind in ("prec", "adopted"):
+                continue
+            levels = path(c.rule_id)  # deepest level that exists in our laws
+            found = {r["rule_id"] for r in self.scroll("laws", [any_of("rule_id", levels)])}
+            hit = next((x for x in reversed(levels) if x in found), None)
+            if hit and hit not in cited:
+                cited.append(hit)
+        return {"cited": cited, "categories": categories(q)}
+
+    def search_laws(self, state: State) -> State:
+        q, cited = state["question"], state.get("cited", [])
+        laws = []
+        for rid in cited[:TOP_LAWS]:  # named clauses first; best-matching piece if split
+            pieces = self.rerank(q, self.scroll("laws", [one_of("rule_id", rid)]))
+            if pieces:
+                laws.append(dict(pieces[0], cited=True))
+        for it in self.rerank(q, self.hybrid(self.laws_store, q, LAW_POOL, self.category_filter(state["categories"]))):
+            if len(laws) >= TOP_LAWS:
+                break
+            if any(a == it["rule_id"] or it["rule_id"].startswith(a + ":") or a.startswith(it["rule_id"] + ":")
+                   for a in (l["rule_id"] for l in laws)):
+                continue  # one per clause family
+            laws.append(dict(it, cited=False))
+        return {"laws": laws}
+
+    def add_parents(self, state: State) -> State:
+        q = state["question"]
+        for law in state["laws"]:
+            above = path(law["rule_id"])[:-1]
+            recs = {r["rule_id"]: r for r in self.scroll("laws", [any_of("rule_id", above)]) if r["piece"] == 0}
+            law["parents"] = [recs[a] for a in reversed(above) if a in recs][:2]   # nearest first
+            law["subclauses"] = []
+            if not law["parents"]:  # no parent: its 2 sub-clauses that best match the question
+                kids = self.hybrid(self.laws_store, q, 2, models.Filter(must=[one_of("parent_id", law["rule_id"])]))
+                law["subclauses"] = [k for k in kids if k["rule_id"] != law["rule_id"]][:2]
+        return {"laws": state["laws"]}
+
+    def search_cases(self, state: State) -> State:
+        q, laws = state["question"], state["laws"]
+        pool: dict[str, dict] = {}
+
+        def add(items: list[dict], via: str | None):
+            for it in items:
+                e = pool.setdefault(it["chunk_id"], dict(it, via=set()))
+                if via:
+                    e["via"].add(via)
+
+        for law in laws:
+            rid = law["rule_id"]
+            hits = self.hybrid(self.cases_store, q, CASE_POOL, models.Filter(must=[any_of("cite_paths", [rid])]))
+            for p in law["parents"]:  # few cases cite the clause itself: widen to its parents
+                if len(hits) >= CASE_POOL:
+                    break
+                hits += self.hybrid(self.cases_store, q, CASE_POOL - len(hits),
+                                    models.Filter(must=[any_of("cite_targets", [p["rule_id"]])]))
+            add(hits, rid)
+        add(self.hybrid(self.cases_store, q, CASE_POOL, self.category_filter(state["categories"])), None)
+
+        ranked = self.rerank(q, list(pool.values()))
+        key = lambda c: c["score"] + (PRECEDENT_EDGE if c["authority"] in ("precedent", "adopted") else 0)
+        ranked.sort(key=lambda c: -key(c))
+
+        chosen, per_doc, sections = [], {}, set()
+
+        def take(c: dict) -> bool:
+            if c["parent_id"] in sections or per_doc.get(c["case_id"], 0) >= MAX_PER_DECISION:
+                return False
+            chosen.append(c)
+            sections.add(c["parent_id"])
+            per_doc[c["case_id"]] = per_doc.get(c["case_id"], 0) + 1
+            return True
+
+        for law in laws:  # at least one case per law, if any cite it
+            for c in ranked:
+                if law["rule_id"] in c["via"] and c not in chosen and take(c):
+                    break
+        for c in ranked:
+            if len(chosen) >= TOP_CASES:
+                break
+            if c not in chosen:
+                take(c)
+        chosen = sorted(chosen[:TOP_CASES], key=lambda c: -key(c))
+
+        law_ids = [l["rule_id"] for l in laws]
+        for c in chosen:
+            c["applies_to"] = [r for r in law_ids if r in c.get("cite_paths", [])]
+            concl = sorted(self.scroll("cases", [one_of("case_id", c["case_id"]), one_of("section", "CONCLUSION")]),
+                           key=lambda x: x["piece"])
+            c["conclusion"] = " ".join(body(x["text"]) for x in concl) if c["section"] != "CONCLUSION" else ""
+        seen = {c["case_id"] for c in chosen}
+        more = []
+        for c in ranked:
+            if len(more) >= MORE_RELATED:
+                break
+            if c["case_id"] not in seen:
+                seen.add(c["case_id"])
+                more.append(c)
+        return {"cases": chosen, "more_cases": more}
+
+    def coverage_check(self, state: State) -> State:
+        best = max([x.get("score", 0.0) for x in state.get("laws", []) + state.get("cases", [])] or [0.0])
+        return {"best_score": best, "covered": bool(state.get("cited")) or best >= MIN_SCORE}
+
+    def format_sources(self, state: State) -> State:
+        """Tagged source blocks for the prompt (laws first, strongest case last) and cards for the UI."""
+        laws, cases = state["laws"], state["cases"]
+        label = {l["rule_id"]: l["label"] for l in laws}
+        law_tag = {l["rule_id"]: f"L{i}" for i, l in enumerate(laws, 1)}
+        blocks, law_cards, case_cards = [], [], []
+        for i, l in enumerate(laws, 1):
+            tag = f"L{i}"
+            parts = [f"[Parent] {body(p['text'])}" for p in reversed(l["parents"])]  # outermost first
+            parts.append(body(l["text"]))
+            parts += [f"[Sub-clause] {body(s['text'])}" for s in l["subclauses"]]
+            blocks.append(f"[{tag}] {l['label']} · {l['authority']} · current as of {l['last_updated']}\n"
+                          + "\n".join(parts))
+            law_cards.append({"tag": tag, "label": l["label"], "authority": l["authority"],
+                              "last_updated": l["last_updated"], "url": l["url"], "cited_in_question": l["cited"]})
+        tags = {c["chunk_id"]: f"C{i}" for i, c in enumerate(cases, 1)}  # C1 = best
+        for c in reversed(cases):  # strongest case placed last in the prompt
+            tag = tags[c["chunk_id"]]
+            head = f"[{tag}] {c['citation']} · {WEIGHT.get(c['authority'], c['authority'])} · outcome: {c['outcome']}"
+            warn = [f"applied {id_label(n['clause'])} as worded in the {n['text_as_of']} text; "
+                    f"that text has since {'been removed' if n['status'] == 'removed' else 'changed'}"
+                    for n in c.get("version_notes", [])]
+            if warn:
+                head += " · NOTE: " + "; ".join(warn)
+            text = body(c["text"])
+            if c["conclusion"]:
+                text += f"\nConclusion: {c['conclusion']}"
+            if c["applies_to"]:
+                text += "\nApplies: " + ", ".join(f"{label[r]} [{law_tag[r]}]" for r in c["applies_to"])
+            blocks.append(f"{head}\n{text}")
+        for c in cases:
+            quote = " ".join(re.split(r"(?<=[.;])\s+", body(c["text"]))[:2])
+            case_cards.append({"tag": tags[c["chunk_id"]], "citation": c["citation"],
+                               "weight": WEIGHT.get(c["authority"], c["authority"]), "outcome": c["outcome"],
+                               "categories": c["categories"], "applies_to": [label[r] for r in c["applies_to"]],
+                               "quote": quote, "section": c["section"], "url": c["url"],
+                               "version_notes": c.get("version_notes", [])})
+        more = [{"citation": c["citation"], "weight": WEIGHT.get(c["authority"], c["authority"]),
+                 "outcome": c["outcome"], "url": c["url"]} for c in state.get("more_cases", [])]
+        return {"sources": "\n\n".join(blocks),
+                "cards": {"related_laws": law_cards, "related_cases": case_cards, "more_cases": more}}
+
+    def run(self, question: str) -> State:
+        """All steps in order (the graph will do the same, plus the LLM)."""
+        state: State = {"question": question}
+        for step in (self.read_citations, self.search_laws, self.add_parents, self.search_cases,
+                     self.coverage_check, self.format_sources):
+            state.update(step(state))
+        return state
