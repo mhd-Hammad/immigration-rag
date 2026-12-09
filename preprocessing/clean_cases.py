@@ -33,7 +33,8 @@ BOILERPLATE = re.compile(r"possible ineligibility for future visas or other immi
                          re.I)
 OCR_TEXT_FIXES = [(re.compile(r"\bofthe\b"), "of the"), (re.compile(r"\bANAL\s?YS[rI]S\b"), "ANALYSIS"),
                   (re.compile(r"\bburden ofproof\b"), "burden of proof"), (re.compile(r"\(b\)\s*\(6\)"), ""),
-                  (re.compile(r"\bUSC(?:TS|1S|JS|lS|US|ES|[!/|]S)(?![A-Za-z])"), "USCIS")]  # OCR misreads of USCIS
+                  (re.compile(r"\bUSC(?:TS|1S|JS|lS|US|ES|[!/|]S)(?![A-Za-z])"), "USCIS"),  # OCR misreads of USCIS
+                  (re.compile(r"\b(SPECIAL|[Ss]pecial)\s+(TY|ty)\b"), r"\1\2")]           # "SPECIAL TY OCCUPATION"
 
 # Court abbreviations for citation lines (CourtListener court_id -> Bluebook)
 COURT_ABBR = {"dcd": "D.D.C.", "cand": "N.D. Cal.", "flsd": "S.D. Fla.", "ned": "D. Neb.", "utd": "D. Utah",
@@ -41,6 +42,9 @@ COURT_ABBR = {"dcd": "D.D.C.", "cand": "N.D. Cal.", "flsd": "S.D. Fla.", "ned": 
               "ord": "D. Or.", "cod": "D. Colo.", "med": "D. Me.", "txsd": "S.D. Tex.", "ilnd": "N.D. Ill.",
               "cadc": "D.C. Cir.", "ca2": "2d Cir.", "ca4": "4th Cir.", "ca5": "5th Cir.", "ca7": "7th Cir.",
               "ca8": "8th Cir.", "ca11": "11th Cir."}
+# CourtListener data fixes: same opinion listed twice, and a district opinion filed under the D.C. Circuit
+DUPLICATE_OPINIONS = {4416771}  # = 7254413, Sagarwala v. Cissna, 387 F. Supp. 3d 56 (D.D.C. 2019)
+COURT_FIX = {7254413: ("dcd", "District Court, District of Columbia")}  # docket "18-2860 (RC)" is D.D.C.
 MONTHS = ["Jan.", "Feb.", "Mar.", "Apr.", "May", "June", "July", "Aug.", "Sept.", "Oct.", "Nov.", "Dec."]
 
 
@@ -314,6 +318,10 @@ def main() -> None:
                       "decision_date": str(year), "decision_year": year, "url": r["url"], "self_ids": [self_id],
                       "aliases": [r["name"], r["citation"]]}, split_sections(blocks), full))
     for r in court:
+        if r["opinion_id"] in DUPLICATE_OPINIONS:
+            continue
+        if r["opinion_id"] in COURT_FIX:
+            r = dict(r, court_id=COURT_FIX[r["opinion_id"]][0], court=COURT_FIX[r["opinion_id"]][1])
         data = json.loads((ROOT / f"data/raw/courtlistener/opinions/{r['opinion_id']}.json").read_text(encoding="utf-8"))
         lines = court_lines(data)
         full = " ".join(lines)
