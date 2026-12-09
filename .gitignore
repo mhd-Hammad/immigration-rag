@@ -32,6 +32,9 @@ qdrant_storage/
 *.sqlite
 *.db
 
+# Local test notebooks (run on Colab from Kiro; not part of the project code)
+dev/
+
 # --- Editors / OS / logs -------------------------------------------------
 .vscode/
 .idea/
