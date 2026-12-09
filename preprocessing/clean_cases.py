@@ -1,4 +1,4 @@
-"""Clean cases into section records and write case-to-law links."""
+"""Clean cases into section records with citations and a citation line."""
 
 from __future__ import annotations
 
@@ -14,12 +14,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "preprocessing"))
 sys.path.insert(0, str(ROOT / "ingestion"))
 from citations import find_citations, learn_precedent_names, pm_volume_map  # noqa: E402
-from linking import LawIndex  # noqa: E402
 from terms import build_keywords, categories, forms, legal_terms  # noqa: E402
 
 MANIFESTS = ROOT / "data/processed/manifests"
 OUT_CASES = ROOT / "data/processed/cases/cases.jsonl"
-OUT_LINKS = ROOT / "data/processed/map/links.jsonl"
 
 AAO_CATEGORY = {"EB-2/NIW": ["EB-2", "NIW"]}  # AAO topic -> our category names (others map 1:1)
 HEADER_NOISE = re.compile(r"^(U\.S\.\s*Citizenship|and Immigration|Services|Non-Precedent Decision of the|"
@@ -34,7 +32,23 @@ BOILERPLATE = re.compile(r"possible ineligibility for future visas or other immi
                          r"issuance of a Form I-862,?\s*Notice to Appear|Those proceedings may result in",
                          re.I)
 OCR_TEXT_FIXES = [(re.compile(r"\bofthe\b"), "of the"), (re.compile(r"\bANAL\s?YS[rI]S\b"), "ANALYSIS"),
-                  (re.compile(r"\bburden ofproof\b"), "burden of proof"), (re.compile(r"\(b\)\s*\(6\)"), "")]
+                  (re.compile(r"\bburden ofproof\b"), "burden of proof"), (re.compile(r"\(b\)\s*\(6\)"), ""),
+                  (re.compile(r"\bUSC(?:TS|1S|JS|lS|US|ES|[!/|]S)(?![A-Za-z])"), "USCIS")]  # OCR misreads of USCIS
+
+# Court abbreviations for citation lines (CourtListener court_id -> Bluebook)
+COURT_ABBR = {"dcd": "D.D.C.", "cand": "N.D. Cal.", "flsd": "S.D. Fla.", "ned": "D. Neb.", "utd": "D. Utah",
+              "mad": "D. Mass.", "vaed": "E.D. Va.", "mied": "E.D. Mich.", "nyed": "E.D.N.Y.", "gand": "N.D. Ga.",
+              "ord": "D. Or.", "cod": "D. Colo.", "med": "D. Me.", "txsd": "S.D. Tex.", "ilnd": "N.D. Ill.",
+              "cadc": "D.C. Cir.", "ca2": "2d Cir.", "ca4": "4th Cir.", "ca5": "5th Cir.", "ca7": "7th Cir.",
+              "ca8": "8th Cir.", "ca11": "11th Cir."}
+MONTHS = ["Jan.", "Feb.", "Mar.", "Apr.", "May", "June", "July", "Aug.", "Sept.", "Oct.", "Nov.", "Dec."]
+
+
+def cite_date(iso: str) -> str:
+    """'2026-11-02' -> 'Nov. 2, 2026'; a bare year stays as is."""
+    if len(iso) < 10:
+        return iso
+    return f"{MONTHS[int(iso[5:7]) - 1]} {int(iso[8:10])}, {iso[:4]}"
 # AAO PDF text layer has "users" for "USCIS"; keep real uses ("end users", "number of users")
 USERS = re.compile(r"\busers\b")
 REAL_USERS = re.compile(r"(?:\bend[\s-]|\b(?:unique|few|potential|eventual|SME|customers,|companies,|alert\[ed\])\s+"
@@ -207,8 +221,7 @@ def court_authority(court: str) -> str:
     return "district"
 
 
-def make_records(doc: dict, sections: list[dict], full_text: str, names: dict, index: LawIndex,
-                 prec_ids: dict[str, str], links: list[dict]) -> list[dict]:
+def make_records(doc: dict, sections: list[dict], full_text: str, names: dict) -> list[dict]:
     vols = pm_volume_map(full_text)
     doc_cites = find_citations(full_text, names, vols)
     doc_ids = [c.rule_id for c in doc_cites if c.rule_id]
@@ -226,17 +239,6 @@ def make_records(doc: dict, sections: list[dict], full_text: str, names: dict, i
         for c in cites:
             if not c.rule_id:
                 continue
-            if c.kind in ("prec", "adopted"):
-                target = prec_ids.get(c.rule_id)
-                match = "case" if target else "none"
-            else:
-                res = index.resolve(c.rule_id)
-                target, match = res.target, res.match
-            links.append({"case_id": doc["case_id"], "section_id": section_id, "section": s["name"],
-                          "cited_as": c.raw, "kind": c.kind, "rule_id": c.rule_id, "label": c.label,
-                          "target": target, "match": match, "decision_year": doc["decision_year"],
-                          "source": doc["source"], "authority": doc["authority"], "outcome": doc["outcome"],
-                          "categories": cats})
             cite_ids.append(c.rule_id)
             cite_labels.append(c.label)
         cite_ids = list(dict.fromkeys(cite_ids))
@@ -249,7 +251,7 @@ def make_records(doc: dict, sections: list[dict], full_text: str, names: dict, i
         out.append({
             "case_id": doc["case_id"], "section_id": section_id, "section": s["name"], "section_index": i,
             "source": doc["source"], "authority": doc["authority"], "court": doc.get("court", ""),
-            "title": doc["title"], "categories": cats, "forms": f,
+            "title": doc["title"], "citation": doc["citation"], "categories": cats, "forms": f,
             "procedure": doc["procedure"], "outcome": doc["outcome"], "outcome_text": doc.get("outcome_text", ""),
             "outcome_method": doc.get("outcome_method", "stated"),
             "decision_date": doc["decision_date"], "decision_year": doc["decision_year"],
@@ -263,7 +265,6 @@ def make_records(doc: dict, sections: list[dict], full_text: str, names: dict, i
 
 
 def main() -> None:
-    index = LawIndex.load()
     aao = [json.loads(l) for l in (MANIFESTS / "aao.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     # Precedent manifest is re-read from raw so newly fetched precedents are included.
     prec_rows = [json.loads(l) for l in (ROOT / "data/raw/precedents/manifest.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -285,8 +286,9 @@ def main() -> None:
                       "base_categories": AAO_CATEGORY.get(r["category"], [r["category"]]),
                       "procedure": aao_procedure(header, orders), "outcome": outcome, "outcome_text": " | ".join(orders),
                       "decision_date": r["decision_date"], "decision_year": int(r["decision_date"][:4]),
+                      "citation": f"AAO Non-Precedent Decision, {r['category']} (AAO {cite_date(r['decision_date'])}),"
+                                  f" No. {r['file'][:-4].split('_')[-1]}",
                       "url": r["url"], "forms": forms(header)}, split_sections(blocks), full))
-    prec_ids = {}
     for r in prec_rows:
         blocks, first = pdf_blocks(ROOT / "data/raw/precedents/pdfs" / r["file"])
         full = " ".join(b["text"] for b in blocks)
@@ -305,10 +307,10 @@ def main() -> None:
             ym = re.search(r"\((?:AAO\s+)?[A-Za-z.]+\s+\d{1,2},\s+(\d{4})\)", r["citation"])
             year = int(ym.group(1)) if ym else int(yr)
             label = r["citation"]
-        prec_ids[self_id] = case_id
+        citation = f"{label} ({r['decided_by']} {year})" if r["kind"] == "precedent" and r.get("decided_by") else label
         docs.append(({"case_id": case_id, "source": "precedent" if r["kind"] == "precedent" else "adopted",
                       "authority": r["precedent_status"], "source_label": "AAO precedent decision" if r["kind"] == "precedent" else "AAO adopted decision",
-                      "title": label, "base_categories": [], "procedure": "precedent", "outcome": "n/a",
+                      "title": label, "citation": citation, "base_categories": [], "procedure": "precedent", "outcome": "n/a",
                       "decision_date": str(year), "decision_year": year, "url": r["url"], "self_ids": [self_id],
                       "aliases": [r["name"], r["citation"]]}, split_sections(blocks), full))
     for r in court:
@@ -316,24 +318,27 @@ def main() -> None:
         lines = court_lines(data)
         full = " ".join(lines)
         outcome, sentence = court_outcome(full)
+        abbr = COURT_ABBR.get(r["court_id"], r["court"])
+        if r.get("citation"):   # "Intel Corp. v. USCIS, 739 F. Supp. 3d 762 (N.D. Cal. 2024)"
+            citation = f"{r['case_name']}, {r['citation'][0]} ({abbr} {r['date_filed'][:4]})"
+        else:                   # no reporter yet: docket number and full date
+            docket = re.sub(r"^(?:Civil\s+Action\s+)?No\.?\s*", "", r["docket_number"] or "", flags=re.I)
+            citation = f"{r['case_name']}, No. {docket} ({abbr} {cite_date(r['date_filed'])})"
         docs.append(({"case_id": f"court-{r['opinion_id']}", "source": "court", "authority": court_authority(r["court"]),
-                      "court": r["court"], "source_label": r["court"], "title": r["case_name"],
+                      "court": r["court"], "source_label": r["court"], "title": r["case_name"], "citation": citation,
                       "base_categories": r["relevant_categories"], "procedure": "lawsuit", "outcome": outcome,
                       "outcome_text": sentence, "outcome_method": "inferred",
                       "decision_date": r["date_filed"], "decision_year": int(r["date_filed"][:4]), "url": r["url"],
                       "aliases": [r.get("docket_number") or ""] + (r.get("citation") or [])}, court_sections(lines), full))
 
     names = learn_precedent_names(full for _, _, full in docs)
-    records, links = [], []
+    records = []
     for doc, sections, full in docs:
-        records += make_records(doc, sections, full, names, index, prec_ids, links)
+        records += make_records(doc, sections, full, names)
 
     OUT_CASES.parent.mkdir(parents=True, exist_ok=True)
-    OUT_LINKS.parent.mkdir(parents=True, exist_ok=True)
     OUT_CASES.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records), encoding="utf-8")
-    OUT_LINKS.write_text("".join(json.dumps(l, ensure_ascii=False) + "\n" for l in links), encoding="utf-8")
     print(f"{len(docs)} documents -> {len(records)} case sections -> {OUT_CASES.relative_to(ROOT)}")
-    print(f"{len(links)} citations -> {OUT_LINKS.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":
