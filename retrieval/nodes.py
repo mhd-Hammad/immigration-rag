@@ -22,7 +22,9 @@ LAW_POOL = 30          # hybrid candidates sent to the reranker
 CASE_POOL = 20         # per law, and for the direct case search
 MAX_PER_DECISION = 2
 PRECEDENT_EDGE = 0.05  # precedent/adopted win when within this reranker score
-MIN_SCORE = 0.3        # coverage check; to be tuned on the test set
+MIN_SCORE = 0.9        # coverage check; reranker scores good matches ~1.0 (off-topic test got 0.83). Tune on test set
+RESTATING = {"LAW", "LEGAL FRAMEWORK", "LEGAL STANDARD", "LEGAL STANDARDS", "STATUTORY FRAMEWORK", "INTRODUCTION"}
+RESTATING_PENALTY = 0.05  # these sections mostly repeat the law text the laws already give
 MORE_RELATED = 5
 
 WEIGHT = {"precedent": "Binding precedent", "adopted": "Binding on USCIS (adopted decision)",
@@ -163,7 +165,8 @@ class Search:
         add(self.hybrid(self.cases_store, q, CASE_POOL, self.category_filter(state["categories"])), None)
 
         ranked = self.rerank(q, list(pool.values()))
-        key = lambda c: c["score"] + (PRECEDENT_EDGE if c["authority"] in ("precedent", "adopted") else 0)
+        key = lambda c: (c["score"] + (PRECEDENT_EDGE if c["authority"] in ("precedent", "adopted") else 0)
+                         - (RESTATING_PENALTY if c["section"] in RESTATING else 0))
         ranked.sort(key=lambda c: -key(c))
 
         chosen, per_doc, sections = [], {}, set()
@@ -213,9 +216,18 @@ class Search:
         label = {l["rule_id"]: l["label"] for l in laws}
         law_tag = {l["rule_id"]: f"L{i}" for i, l in enumerate(laws, 1)}
         blocks, law_cards, case_cards = [], [], []
+        shown: dict[str, str] = {}  # parent rule_id -> tag of the block that already shows it
         for i, l in enumerate(laws, 1):
             tag = f"L{i}"
-            parts = [f"[Parent] {body(p['text'])}" for p in reversed(l["parents"])]  # outermost first
+            parts = []
+            for p in reversed(l["parents"]):  # outermost first; each parent text only once in the prompt
+                if p["rule_id"] in law_tag:
+                    parts.append(f"[Parent] {p['label']}: see [{law_tag[p['rule_id']]}]")
+                elif p["rule_id"] in shown:
+                    parts.append(f"[Parent] {p['label']}: shown above in [{shown[p['rule_id']]}]")
+                else:
+                    parts.append(f"[Parent] {body(p['text'])}")
+                    shown[p["rule_id"]] = tag
             parts.append(body(l["text"]))
             parts += [f"[Sub-clause] {body(s['text'])}" for s in l["subclauses"]]
             blocks.append(f"[{tag}] {l['label']} · {l['authority']} · current as of {l['last_updated']}\n"
