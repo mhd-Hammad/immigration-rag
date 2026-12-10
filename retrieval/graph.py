@@ -36,6 +36,7 @@ TAG = re.compile(r"\[((?:[LC]\d+)(?:\s*,\s*[LC]\d+)*)\]")
 
 
 class AnswerState(State, total=False):
+    pii_found: list[str]
     answer: str
     tags_used: list[str]
     tags_dropped: list[str]
@@ -84,14 +85,20 @@ def decline(state: AnswerState) -> AnswerState:
             "cards": {"related_laws": [], "related_cases": [], "more_cases": []}}
 
 
-def build_graph(search: Search, llm):
+def build_graph(search: Search, llm, pii=None):
+    """pii: a guard.PiiMasker; when given, the question is masked before anything else sees it."""
     g = StateGraph(AnswerState)
+    first = "read_citations"
+    if pii is not None:
+        g.add_node("mask_pii", pii.node)
+        g.add_edge("mask_pii", "read_citations")
+        first = "mask_pii"
     for name, fn in [("read_citations", search.read_citations), ("search_laws", search.search_laws),
                      ("add_parents", search.add_parents), ("search_cases", search.search_cases),
                      ("coverage_check", search.coverage_check), ("format_sources", search.format_sources),
                      ("generate", generate_node(llm)), ("check_tags", check_tags), ("decline", decline)]:
         g.add_node(name, fn)
-    g.add_edge(START, "read_citations")
+    g.add_edge(START, first)
     for a, b in [("read_citations", "search_laws"), ("search_laws", "add_parents"), ("add_parents", "search_cases"),
                  ("search_cases", "coverage_check"), ("format_sources", "generate"), ("generate", "check_tags")]:
         g.add_edge(a, b)
