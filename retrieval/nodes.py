@@ -27,6 +27,8 @@ RESTATING = {"LAW", "LEGAL FRAMEWORK", "LEGAL STANDARD", "LEGAL STANDARDS", "STA
 RESTATING_PENALTY = 0.05  # these sections mostly repeat the law text the laws already give
 MORE_RELATED = 5
 UNIT_WORDS = 500       # a clause with all its sub-clauses up to this size is sent whole
+BINDING = {"regulation", "statute"}
+BINDING_POOL = 15      # candidates for the regulation/statute slot
 
 WEIGHT = {"precedent": "Binding precedent", "adopted": "Binding on USCIS (adopted decision)",
           "non-precedent": "Not binding (AAO non-precedent)", "district": "Federal district court",
@@ -120,13 +122,6 @@ class Search:
             it["score"] = s
         return sorted(items, key=lambda x: -x["score"])
 
-    @staticmethod
-    def category_filter(cats: list[str]) -> models.Filter | None:
-        if not cats:
-            return None  # keep chunks of that category, and general ones with none
-        return models.Filter(should=[any_of("categories", cats),
-                                     models.IsEmptyCondition(is_empty=models.PayloadField(key="metadata.categories"))])
-
     # --- nodes ---
     def read_citations(self, state: State) -> State:
         q = state["question"]
@@ -148,14 +143,26 @@ class Search:
             pieces = self.rerank(q, self.scroll("laws", [one_of("rule_id", rid)]))
             if pieces:
                 laws.append(dict(pieces[0], cited=True))
-        for it in self.rerank(q, self.hybrid(self.laws_store, q, LAW_POOL, self.category_filter(state["categories"]))):
+        self.pick(laws, self.rerank(q, self.hybrid(self.laws_store, q, LAW_POOL, None)))
+        if laws and not any(l["authority"] in BINDING for l in laws):
+            # Policy Manual explains the rule but does not bind: keep the best regulation or statute too
+            best = self.rerank(q, self.hybrid(self.laws_store, q, BINDING_POOL,
+                                              models.Filter(must=[any_of("authority", list(BINDING))])))
             if len(laws) >= TOP_LAWS:
+                laws.pop()
+            self.pick(laws, best, limit=len(laws) + 1)
+        return {"laws": laws}
+
+    @staticmethod
+    def pick(laws: list[dict], ranked: list[dict], limit: int = TOP_LAWS) -> None:
+        """Add ranked laws up to limit, one per clause family ((A) and (A)(1) cannot both take a slot)."""
+        for it in ranked:
+            if len(laws) >= limit:
                 break
             if any(a == it["rule_id"] or it["rule_id"].startswith(a + ":") or a.startswith(it["rule_id"] + ":")
                    for a in (l["rule_id"] for l in laws)):
-                continue  # one per clause family
+                continue
             laws.append(dict(it, cited=False))
-        return {"laws": laws}
 
     def below(self, rid: str) -> list[dict]:
         """All sub-clause chunks under rid, in document order."""
@@ -222,7 +229,7 @@ class Search:
                 hits += self.hybrid(self.cases_store, q, CASE_POOL - len(hits),
                                     models.Filter(must=[any_of("cite_targets", [p["rule_id"]])]))
             add(hits, rid)
-        add(self.hybrid(self.cases_store, q, CASE_POOL, self.category_filter(state["categories"])), None)
+        add(self.hybrid(self.cases_store, q, CASE_POOL, None), None)
 
         ranked = self.rerank(q, list(pool.values()))
         key = lambda c: (c["score"] + (PRECEDENT_EDGE if c["authority"] in ("precedent", "adopted") else 0)
