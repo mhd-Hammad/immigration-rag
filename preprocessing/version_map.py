@@ -1,10 +1,4 @@
-﻿"""Check regulation citations in older cases against the text in force on the decision date.
-
-For each 8/20 CFR citation in a pre-2026 case: fetch the section as of the decision date
-(eCFR history from 2017, govinfo annual CFR 1996-2016), find the cited paragraph in that old text,
-and match it by content to today's paragraphs. Writes per-case notes; build_chunks.py copies them
-onto the case chunks, so search reads them from Qdrant.
-"""
+"""Compare clauses cited by older cases with the text in force on the decision date (eCFR, govinfo)."""
 
 from __future__ import annotations
 
@@ -216,8 +210,7 @@ def main() -> None:
         if i % 50 == 0:
             print(f"  {i}/{len(todo)}")
 
-    # Per case: clauses it cites whose text has changed or moved since the decision.
-    # build_chunks.py copies these onto the case chunks (version_notes; renumbered ids go into cite_targets).
+    # per case: cited clauses that changed since the decision (copied onto chunks by build_chunks.py)
     notes: dict[str, list[dict]] = {}
     for r in checks:
         if r["status"] not in ("changed", "removed", "renumbered"):

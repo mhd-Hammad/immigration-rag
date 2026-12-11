@@ -24,7 +24,7 @@ RERANK_TASK = "Given a question about US employment-based immigration, retrieve 
 
 
 class BM25Sparse(SparseEmbeddings):
-    """Our BM25 (embedding/sparse.py) behind LangChain's sparse interface. Qdrant adds IDF."""
+    """Our BM25 as LangChain sparse embeddings; Qdrant adds IDF."""
 
     def embed_documents(self, texts: list[str]) -> list[SparseVector]:
         avg = sum(len(tokens(t)) for t in texts) / max(len(texts), 1)
@@ -36,7 +36,7 @@ class BM25Sparse(SparseEmbeddings):
 
 
 class CachedQuery(Embeddings):
-    """One question is searched several times (laws, cases, sub-clauses); embed it once."""
+    """Embed each question once, though it is searched several times."""
 
     def __init__(self, inner: Embeddings):
         self.inner = inner
@@ -50,7 +50,7 @@ class CachedQuery(Embeddings):
 
 
 class QwenReranker(BaseCrossEncoder):
-    """Qwen3-Reranker as a LangChain cross-encoder. Scores are P("yes"), 0-1."""
+    """Qwen3 reranker; scores 0-1."""
 
     def __init__(self, device: str | None = None):
         import torch
@@ -85,7 +85,7 @@ def qdrant_client() -> QdrantClient:
 
 
 def store(client: QdrantClient, name: str, dense: Embeddings) -> QdrantVectorStore:
-    """Hybrid (dense + BM25, merged with RRF inside Qdrant) over an existing collection."""
+    """Hybrid search: dense + BM25, merged with RRF in Qdrant."""
     return QdrantVectorStore(client=client, collection_name=name, embedding=dense, sparse_embedding=BM25Sparse(),
                              retrieval_mode=RetrievalMode.HYBRID, vector_name="dense", sparse_vector_name="bm25",
                              content_payload_key="page_content", metadata_payload_key="metadata")

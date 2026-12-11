@@ -1,9 +1,9 @@
-# --- Secrets -------------------------------------------------------------
+# Secrets
 .env
 .env.*
 !.env.example
 
-# --- Python --------------------------------------------------------------
+# Python
 .venv/
 venv/
 __pycache__/
@@ -11,19 +11,13 @@ __pycache__/
 .pytest_cache/
 .ipynb_checkpoints/
 
-# --- Data ----------------------------------------------------------------
-# Raw downloads (~360 MB, mostly PDFs): re-fetch with the scripts in ingestion/.
+# Frontend
+node_modules/
+dist/
+
+# Data (rebuilt by the pipeline; the app reads Qdrant)
 data/raw/
-
-# Pipeline outputs (laws, cases, version notes): only used to rebuild Qdrant, which the app reads.
 data/processed/
-
-# --- Docs: only the pipeline diagram is shared for now --------------------
-docs/*
-!docs/data_pipeline.drawio
-!docs/data_pipeline.png
-
-# Future stages: chunks, embeddings, local vector DB / database files (large, rebuildable).
 data/chunks/
 data/embeddings/
 *.npy
@@ -32,10 +26,15 @@ qdrant_storage/
 *.sqlite
 *.db
 
-# Local test notebooks (run on Colab from Kiro; not part of the project code)
+# Docs: only the pipeline diagram is shared
+docs/*
+!docs/data_pipeline.drawio
+!docs/data_pipeline.png
+
+# Local tests and notebooks
 dev/
 
-# --- Editors / OS / logs -------------------------------------------------
+# Editors, OS, logs
 .vscode/
 .idea/
 Thumbs.db

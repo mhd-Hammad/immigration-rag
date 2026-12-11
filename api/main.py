@@ -1,10 +1,4 @@
-"""FastAPI backend: POST /ask runs the LangGraph pipeline; GET /health for the host.
-
-Run: uvicorn api.main:app --port 8000   (from the project root)
-Env: QDRANT_URL, QDRANT_API_KEY, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION (required);
-     CHAT_DB (SQLite path, default data/chat_memory.sqlite), ALLOWED_ORIGINS (comma-separated, for the frontend),
-     RATE_LIMIT_PER_MIN (default 10).
-"""
+"""FastAPI backend. Run from the project root: uvicorn api.main:app --port 8000"""
 
 from __future__ import annotations
 
@@ -26,6 +20,7 @@ from pydantic import BaseModel, Field, field_validator
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "retrieval"))
 
+# Optional env: CHAT_DB (SQLite path), ALLOWED_ORIGINS (frontend URLs), RATE_LIMIT_PER_MIN (default 10)
 REQUIRED_ENV = ["QDRANT_URL", "QDRANT_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"]
 THREAD_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
@@ -53,7 +48,7 @@ class AskRequest(BaseModel):
 class AskResponse(BaseModel):
     thread_id: str
     answer: str
-    status: str                 # answered | not_covered | out_of_scope | no_citation
+    status: str                 # answered | general | not_covered | out_of_scope | no_citation
     related_laws: list[dict]
     related_cases: list[dict]
     more_cases: list[dict]
@@ -61,7 +56,7 @@ class AskResponse(BaseModel):
 
 
 class RateLimiter:
-    """Simple per-client limit (in memory; enough for one server)."""
+    """Questions per minute per client, in memory."""
 
     def __init__(self, per_minute: int):
         self.per_minute, self.hits = per_minute, defaultdict(deque)
@@ -101,13 +96,15 @@ def build_real_graph():
 def status_of(out: dict) -> str:
     if out.get("blocked"):
         return out["blocked"]
+    if out.get("general"):
+        return "general"
     if not out.get("covered", True):
         return "not_covered"
     return "answered" if out.get("tags_used") else "no_citation"
 
 
 def create_app(graph=None) -> FastAPI:
-    """graph: a compiled LangGraph app; built from the real services when not given (tests pass a stand-in)."""
+    """graph: built from the real services when not given."""
     limiter = RateLimiter(int(os.environ.get("RATE_LIMIT_PER_MIN", "10")))
 
     @asynccontextmanager
@@ -135,7 +132,7 @@ def create_app(graph=None) -> FastAPI:
         try:
             out = await run_in_threadpool(app.state.graph.invoke, {"question": req.question},
                                           {"configurable": {"thread_id": thread_id}})
-        except Exception as e:  # do not leak internals or the question into the error
+        except Exception as e:  # no internals in the error
             raise HTTPException(status_code=502, detail="The answer service failed; please try again.") from e
         cards = out.get("cards") or {}
         return AskResponse(thread_id=thread_id, answer=out["answer"], status=status_of(out),
@@ -145,4 +142,4 @@ def create_app(graph=None) -> FastAPI:
     return app
 
 
-app = create_app()  # models load at server startup, not on import
+app = create_app()  # models load at startup
