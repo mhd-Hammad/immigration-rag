@@ -135,10 +135,19 @@ Preprocessing requirements that follow from this flow: every law section has `pa
 - Every change to chunking, embeddings, or prompts reruns the evaluation to catch regressions.
 
 ### Answer safety
-- Every claim cites a retrieved passage. If nothing relevant is retrieved, the system says it doesn't know.
-- Scope guard: decline questions outside employment-based immigration and requests for legal advice on a specific case.
-- Prompt-injection defense: retrieved text and user input are treated as data, not instructions.
-- Disclaimer and data-freshness warnings on answers.
+Users are the firm's own staff, and the sources are official government text, so the guards protect client data and
+answer quality rather than filter what lawyers may ask (questions about fraud findings or a client's facts are allowed).
+- PII masking (GLiNER, open source, CPU, plus exact patterns for A-numbers and USCIS receipt numbers): names, contact
+  details, passport and ID numbers are replaced with tags before search or the LLM see the question. Case names stay.
+- Scope check: one short LLM call; questions outside employment-based immigration, or about live facts the legal
+  texts cannot hold (processing times, fees, case status), are refused.
+- Injection-safe prompt: the question and sources are wrapped as data, and the model is told never to follow
+  instructions found inside them.
+- Every claim cites a retrieved passage; tags the model was not given are removed; an answer with no citation is
+  replaced by a "could not produce a cited answer" message. If nothing relevant is retrieved, the system declines.
+- Disclaimer, the date of the law text used, and a note when a case applied older wording of a regulation.
+- Not included: a content-moderation model (e.g. Llama Guard) or a jailbreak detector (e.g. Prompt Guard). For an
+  internal tool they would block legitimate legal research; add them if the app is opened to the public.
 
 ### Data pipeline
 - Idempotent ingestion using stable chunk IDs and content hashes, so re-runs create no duplicates.

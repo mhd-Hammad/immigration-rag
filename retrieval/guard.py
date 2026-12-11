@@ -1,4 +1,4 @@
-"""Guardrails before search: mask personal data (PII) in the question with GLiNER."""
+"""Guardrails before search: mask personal data (GLiNER), check topic scope."""
 
 from __future__ import annotations
 
@@ -52,3 +52,32 @@ class PiiMasker:
         """Graph node: search and the LLM only ever see the masked question."""
         masked, found = self.mask(state["question"])
         return {"question": masked, "pii_found": found}
+
+
+# --- Topic scope check (Claude on Bedrock, one short call) ---
+SCOPE_PROMPT = """You screen questions for a research tool on US employment-based immigration law \
+(employment visas such as H-1B, L-1, O-1, E-2, TN; employment green cards EB-1 to EB-3, NIW, PERM; \
+and the USCIS/DOL rules, procedures, and appeals for them).
+
+Answer "yes" if the question asks about these laws, rules, evidence, procedures, or how they were applied.
+Answer "no" if it is about another area (family, asylum, citizenship, criminal, tax), is not about law at all, \
+or asks for live facts our legal texts cannot hold (current processing times, fees, case status).
+Reply with one word: yes or no.
+
+Question: {question}"""
+
+
+def make_scope_check(llm):
+    def in_scope(question: str) -> bool:
+        reply = llm.invoke(SCOPE_PROMPT.format(question=question))
+        text = reply.content if isinstance(reply.content, str) else "".join(
+            b.get("text", "") for b in reply.content if isinstance(b, dict))
+        return not text.strip().lower().startswith("no")
+    return in_scope
+
+
+def make_input_check(in_scope) -> callable:
+    """Graph node: refuse off-topic questions before search."""
+    def check_input(state: dict) -> dict:
+        return {"blocked": "" if in_scope(state["question"]) else "out_of_scope"}
+    return check_input
