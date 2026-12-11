@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import operator
 import os
 import re
+from typing import Annotated
 
 from langchain_aws import ChatBedrockConverse
 from langchain_core.prompts import ChatPromptTemplate
@@ -44,7 +46,21 @@ AUTHORITY_NAME = {"regulation": "regulations", "statute": "INA", "policy": "USCI
 TAG = re.compile(r"\[((?:[LC]\d+)(?:\s*,\s*[LC]\d+)*)\]")
 
 
+REWRITE_SYSTEM = """You rewrite follow-up questions. You never answer them.
+Given a conversation and a follow-up question, write the follow-up as one standalone question that can be searched
+on its own: replace words like "it", "that", "these", "the employer", "this criterion" with what they refer to in
+the conversation. Do not add facts, numbers, or answers. Keep clause numbers, case names, and tags such as [PERSON]
+exactly as written. If the follow-up is already standalone, return it unchanged.
+Output only the question, inside <q> and </q>."""
+REWRITE_HUMAN = "<conversation>\n{history}\n</conversation>\n\n<follow_up>{question}</follow_up>"
+Q_TAG = re.compile(r"<q>\s*(.*?)\s*</q>", re.S)
+HISTORY_TURNS = 3          # earlier turns used to rewrite a follow-up
+HISTORY_ANSWER_WORDS = 80  # each earlier answer is shortened to this for the rewrite
+
+
 class AnswerState(State, total=False):
+    asked: str            # the question as the user asked it (after PII masking)
+    history: Annotated[list[dict], operator.add]   # [{"question", "answer"}], kept per conversation
     pii_found: list[str]
     blocked: str          # "" or "out_of_scope"
     answer: str
@@ -110,33 +126,65 @@ def refuse(state: AnswerState) -> AnswerState:
     return {"answer": REFUSE[state["blocked"]], "tags_used": [], "tags_dropped": [], "cards": EMPTY_CARDS}
 
 
-def build_graph(search: Search, llm, pii=None, input_check=None):
+def rewrite_node(llm):
+    chain = ChatPromptTemplate.from_messages([("system", REWRITE_SYSTEM), ("human", REWRITE_HUMAN)]) | llm
+
+    def rewrite(state: AnswerState) -> AnswerState:
+        """Turn a follow-up into a standalone question, using the earlier turns of this conversation."""
+        asked = state["question"]
+        turns = state.get("history", [])[-HISTORY_TURNS:]
+        if not turns:
+            return {"asked": asked}
+        lines = []
+        for t in turns:
+            short = " ".join(TAG.sub("", t["answer"]).split()[:HISTORY_ANSWER_WORDS])
+            lines.append(f"User: {t['question']}\nAssistant: {short}")
+        m = Q_TAG.search(text_of(chain.invoke({"history": "\n\n".join(lines), "question": asked})))
+        standalone = m.group(1).strip() if m else ""
+        if not standalone or len(standalone.split()) > 3 * len(asked.split()) + 40:
+            standalone = asked  # no clean rewrite: search the question as asked
+        return {"asked": asked, "question": standalone}
+    return rewrite
+
+
+def remember(state: AnswerState) -> AnswerState:
+    """Last node of every path: add this turn to the conversation history."""
+    return {"history": [{"question": state.get("asked", state["question"]), "answer": state["answer"]}]}
+
+
+def build_graph(search: Search, llm, pii=None, input_check=None, checkpointer=None):
     """pii: guard.PiiMasker (question masked before anything else sees it).
-    input_check: guard.make_input_check(...) (scope check; off-topic questions are refused)."""
+    input_check: guard.make_input_check(...) (scope check; off-topic questions are refused).
+    checkpointer: LangGraph saver (SQLite locally, Postgres when deployed); call with
+    config={"configurable": {"thread_id": ...}} so each conversation keeps its own history."""
     g = StateGraph(AnswerState)
-    first = "read_citations"
+    steps = [("rewrite", rewrite_node(llm))]  # always runs; does nothing on the first turn
+    if pii is not None:
+        steps.insert(0, ("mask_pii", pii.node))
     if input_check is not None:
-        g.add_node("check_input", input_check)
-        g.add_node("refuse", refuse)
+        steps.append(("check_input", input_check))
+    for name, fn in steps + [("read_citations", search.read_citations), ("search_laws", search.search_laws),
+                             ("add_parents", search.add_parents), ("search_cases", search.search_cases),
+                             ("coverage_check", search.coverage_check), ("format_sources", search.format_sources),
+                             ("generate", generate_node(llm)), ("check_tags", check_tags), ("decline", decline),
+                             ("refuse", refuse), ("remember", remember)]:
+        g.add_node(name, fn)
+
+    order = [n for n, _ in steps]
+    g.add_edge(START, order[0])
+    for a, b in zip(order, order[1:]):
+        g.add_edge(a, b)
+    if input_check is not None:
         g.add_conditional_edges("check_input", lambda s: "refuse" if s.get("blocked") else "read_citations",
                                 {"refuse": "refuse", "read_citations": "read_citations"})
-        g.add_edge("refuse", END)
-        first = "check_input"
-    if pii is not None:
-        g.add_node("mask_pii", pii.node)
-        g.add_edge("mask_pii", first)
-        first = "mask_pii"
-    for name, fn in [("read_citations", search.read_citations), ("search_laws", search.search_laws),
-                     ("add_parents", search.add_parents), ("search_cases", search.search_cases),
-                     ("coverage_check", search.coverage_check), ("format_sources", search.format_sources),
-                     ("generate", generate_node(llm)), ("check_tags", check_tags), ("decline", decline)]:
-        g.add_node(name, fn)
-    g.add_edge(START, first)
+    else:
+        g.add_edge(order[-1], "read_citations")
     for a, b in [("read_citations", "search_laws"), ("search_laws", "add_parents"), ("add_parents", "search_cases"),
                  ("search_cases", "coverage_check"), ("format_sources", "generate"), ("generate", "check_tags")]:
         g.add_edge(a, b)
     g.add_conditional_edges("coverage_check", lambda s: "format_sources" if s["covered"] else "decline",
                             {"format_sources": "format_sources", "decline": "decline"})
-    g.add_edge("check_tags", END)
-    g.add_edge("decline", END)
-    return g.compile()
+    for end in ("check_tags", "decline", "refuse"):
+        g.add_edge(end, "remember")
+    g.add_edge("remember", END)
+    return g.compile(checkpointer=checkpointer)

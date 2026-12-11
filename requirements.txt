@@ -13,4 +13,5 @@ langchain-qdrant
 langchain-huggingface
 langchain-aws
 langgraph
+langgraph-checkpoint-sqlite
 gliner
