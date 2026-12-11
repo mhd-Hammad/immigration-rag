@@ -70,8 +70,11 @@ class AnswerState(State, total=False):
 
 def make_llm(model: str = LLM_MODEL) -> ChatBedrockConverse:
     """AWS keys come from the environment (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION)."""
+    from botocore.config import Config
     return ChatBedrockConverse(model=model, region_name=os.environ.get("AWS_REGION", "us-east-1"),
-                               temperature=0, max_tokens=900)
+                               temperature=0, max_tokens=900,
+                               config=Config(retries={"max_attempts": 6, "mode": "adaptive"},  # Bedrock throttling
+                                             read_timeout=60))
 
 
 def text_of(msg) -> str:
