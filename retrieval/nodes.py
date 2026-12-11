@@ -1,7 +1,4 @@
-"""Search steps (future LangGraph nodes). Each takes the state dict and returns the keys it adds.
-
-Flow: read_citations -> search_laws -> add_parents -> search_cases -> coverage_check -> format_sources
-"""
+"""Search steps used as graph nodes: laws -> parents -> cases -> coverage -> prompt sources."""
 
 from __future__ import annotations
 
@@ -18,17 +15,18 @@ from citations import LEVELS, find_citations  # noqa: E402
 from terms import categories  # noqa: E402
 
 TOP_LAWS, TOP_CASES = 3, 4
-LAW_POOL = 30          # hybrid candidates sent to the reranker
-CASE_POOL = 20         # per law, and for the direct case search
+LAW_POOL = 30          # law candidates for the reranker
+CASE_POOL = 20         # case candidates per law, and for the direct search
 MAX_PER_DECISION = 2
-PRECEDENT_EDGE = 0.05  # precedent/adopted win when within this reranker score
-MIN_SCORE = 0.9        # coverage check; reranker scores good matches ~1.0 (off-topic test got 0.83). Tune on test set
+PRECEDENT_EDGE = 0.05  # binding decisions win close scores
+MIN_SCORE = 0.9        # below this best score: not covered
 RESTATING = {"LAW", "LEGAL FRAMEWORK", "LEGAL STANDARD", "LEGAL STANDARDS", "STATUTORY FRAMEWORK", "INTRODUCTION"}
-RESTATING_PENALTY = 0.05  # these sections mostly repeat the law text the laws already give
+RESTATING_PENALTY = 0.05  # sections that mostly repeat the law
 MORE_RELATED = 5
-UNIT_WORDS = 500       # a clause with all its sub-clauses up to this size is sent whole
+UNIT_WORDS = 500       # clause + sub-clauses up to this size is sent whole
+CARD_WORDS = 30        # words of a law shown on its card
 BINDING = {"regulation", "statute"}
-BINDING_POOL = 15      # candidates for the regulation/statute slot
+BINDING_POOL = 15
 
 WEIGHT = {"precedent": "Binding precedent", "adopted": "Binding on USCIS (adopted decision)",
           "non-precedent": "Not binding (AAO non-precedent)", "district": "Federal district court",
@@ -49,7 +47,7 @@ class State(TypedDict, total=False):
 
 
 def path(rid: str) -> list[str]:
-    """rule_id and every level above it (same rule as chunking/build_chunks.py)."""
+    """rule_id and every level above it."""
     p = rid.split(":")
     base = 3 if p[0] == "cfr" else 2
     return [":".join(p[:i]) for i in range(min(base, len(p)), len(p) + 1)]
@@ -75,7 +73,7 @@ def roman(x: str) -> int:
 
 
 def order_key(rid: str) -> list[int]:
-    """Document order of rule_ids, using the level pattern of each source: (h)(2) < (h)(10), (iv) < (v)."""
+    """Sort key in document order: (h)(2) < (h)(10), (iv) < (v)."""
     p = rid.split(":")
     levels = LEVELS.get(p[0], [])
     key = []
@@ -145,7 +143,7 @@ class Search:
                 laws.append(dict(pieces[0], cited=True))
         self.pick(laws, self.rerank(q, self.hybrid(self.laws_store, q, LAW_POOL, None)))
         if laws and not any(l["authority"] in BINDING for l in laws):
-            # Policy Manual explains the rule but does not bind: keep the best regulation or statute too
+            # only Policy Manual found: add the best regulation or statute
             best = self.rerank(q, self.hybrid(self.laws_store, q, BINDING_POOL,
                                               models.Filter(must=[any_of("authority", list(BINDING))])))
             if len(laws) >= TOP_LAWS:
@@ -155,7 +153,7 @@ class Search:
 
     @staticmethod
     def pick(laws: list[dict], ranked: list[dict], limit: int = TOP_LAWS) -> None:
-        """Add ranked laws up to limit, one per clause family ((A) and (A)(1) cannot both take a slot)."""
+        """Add ranked laws up to limit, one per clause family."""
         for it in ranked:
             if len(laws) >= limit:
                 break
@@ -177,7 +175,7 @@ class Search:
             recs = {r["rule_id"]: r for r in self.scroll("laws", [any_of("rule_id", above)]) if r["piece"] == 0}
             law["parents"] = [recs[a] for a in reversed(above) if a in recs][:2]   # nearest first
 
-        # Siblings (e.g. (A)(2) and (A)(3)) share a small parent: send that parent's whole clause once instead
+        # siblings like (A)(2) and (A)(3): send their small parent once, whole
         merged, groups = [], {}
         for law in laws:
             if law["parents"]:
@@ -199,11 +197,11 @@ class Search:
 
         for law in laws:
             if "subclauses" in law:
-                continue  # merged unit already has its sub-clauses
+                continue
             kids = self.below(law["rule_id"])
             if kids and sum(k["words"] for k in kids) + law["words"] <= UNIT_WORDS:
-                law["subclauses"] = kids  # e.g. a lead-in "...one of the following criteria:" with its criteria
-            elif kids and not law["parents"]:  # large and no parent: its 2 sub-clauses that best match
+                law["subclauses"] = kids  # small: whole clause
+            elif kids and not law["parents"]:  # large, no parent: 2 best sub-clauses
                 hits = self.hybrid(self.laws_store, q, 2, models.Filter(must=[one_of("parent_id", law["rule_id"])]))
                 law["subclauses"] = [k for k in hits if k["rule_id"] != law["rule_id"]][:2]
             else:
@@ -223,7 +221,7 @@ class Search:
         for law in laws:
             rid = law["rule_id"]
             hits = self.hybrid(self.cases_store, q, CASE_POOL, models.Filter(must=[any_of("cite_paths", [rid])]))
-            for p in law["parents"]:  # few cases cite the clause itself: widen to its parents
+            for p in law["parents"]:  # too few: widen to parents
                 if len(hits) >= CASE_POOL:
                     break
                 hits += self.hybrid(self.cases_store, q, CASE_POOL - len(hits),
@@ -246,7 +244,7 @@ class Search:
             per_doc[c["case_id"]] = per_doc.get(c["case_id"], 0) + 1
             return True
 
-        for law in laws:  # at least one case per law, if any cite it
+        for law in laws:  # one case per law first
             for c in ranked:
                 if law["rule_id"] in c["via"] and c not in chosen and take(c):
                     break
@@ -278,16 +276,16 @@ class Search:
         return {"best_score": best, "covered": bool(state.get("cited")) or best >= MIN_SCORE}
 
     def format_sources(self, state: State) -> State:
-        """Tagged source blocks for the prompt (laws first, strongest case last) and cards for the UI."""
+        """Tagged sources for the prompt, and cards for the UI."""
         laws, cases = state["laws"], state["cases"]
         label = {l["rule_id"]: l["label"] for l in laws}
         law_tag = {l["rule_id"]: f"L{i}" for i, l in enumerate(laws, 1)}
         blocks, law_cards, case_cards = [], [], []
-        shown: dict[str, str] = {}  # parent rule_id -> tag of the block that already shows it
+        shown: dict[str, str] = {}  # parent -> tag that already shows it
         for i, l in enumerate(laws, 1):
             tag = f"L{i}"
             parts = []
-            for p in reversed(l["parents"]):  # outermost first; each parent text only once in the prompt
+            for p in reversed(l["parents"]):  # outermost first, each only once
                 if p["rule_id"] in law_tag:
                     parts.append(f"[Parent] {p['label']}: see [{law_tag[p['rule_id']]}]")
                 elif p["rule_id"] in shown:
@@ -299,10 +297,13 @@ class Search:
             parts += [f"[Sub-clause] {body(s['text'])}" for s in l["subclauses"]]
             blocks.append(f"[{tag}] {l['label']} · {l['authority']} · current as of {l['last_updated']}\n"
                           + "\n".join(parts))
+            heading = re.sub(r"^\([^)]*\)\s*", "", (l.get("heading_path") or [""])[-1])
+            words = re.sub(r"[*_]", "", body(l["text"])).split()
             law_cards.append({"tag": tag, "label": l["label"], "authority": l["authority"],
-                              "last_updated": l["last_updated"], "url": l["url"], "cited_in_question": l["cited"]})
+                              "last_updated": l["last_updated"], "url": l["url"], "cited_in_question": l["cited"],
+                              "heading": heading, "summary": " ".join(words[:CARD_WORDS]) + (" …" if len(words) > CARD_WORDS else "")})
         tags = {c["chunk_id"]: f"C{i}" for i, c in enumerate(cases, 1)}  # C1 = best
-        for c in reversed(cases):  # strongest case placed last in the prompt
+        for c in reversed(cases):  # strongest case last
             tag = tags[c["chunk_id"]]
             head = f"[{tag}] {c['citation']} · {WEIGHT.get(c['authority'], c['authority'])} · outcome: {c['outcome']}"
             warn = [f"applied {id_label(n['clause'])} as worded in the {n['text_as_of']} text; "
@@ -329,7 +330,7 @@ class Search:
                 "cards": {"related_laws": law_cards, "related_cases": case_cards, "more_cases": more}}
 
     def run(self, question: str) -> State:
-        """All steps in order (the graph will do the same, plus the LLM)."""
+        """All search steps in order, without the LLM (for testing)."""
         state: State = {"question": question}
         for step in (self.read_citations, self.search_laws, self.add_parents, self.search_cases,
                      self.coverage_check, self.format_sources):
