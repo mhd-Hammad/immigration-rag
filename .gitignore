@@ -26,10 +26,10 @@ qdrant_storage/
 *.sqlite
 *.db
 
-# Docs: only the pipeline diagram is shared
+# Docs: only the diagrams are shared
 docs/*
-!docs/data_pipeline.drawio
-!docs/data_pipeline.png
+!docs/*.drawio
+!docs/*.png
 
 # Local tests and notebooks
 dev/
