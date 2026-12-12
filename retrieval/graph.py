@@ -5,12 +5,12 @@ from __future__ import annotations
 import operator
 import os
 import re
+from datetime import datetime, timezone
 from typing import Annotated
 
 from langchain_aws import ChatBedrockConverse
 from langchain_core.prompts import ChatPromptTemplate
 from langgraph.graph import END, START, StateGraph
-
 from nodes import Search, State
 
 LLM_MODEL = "us.anthropic.claude-haiku-4-5-20251001-v1:0"   # Claude Haiku 4.5 on Bedrock
@@ -190,9 +190,22 @@ def rewrite_node(llm):
     return rewrite
 
 
+def status_of(state: dict) -> str:
+    """answered | general | not_covered | out_of_scope | no_citation"""
+    if state.get("blocked"):
+        return state["blocked"]
+    if state.get("general"):
+        return "general"
+    if not state.get("covered", True):
+        return "not_covered"
+    return "answered" if state.get("tags_used") else "no_citation"
+
+
 def remember(state: AnswerState) -> AnswerState:
-    """Save this turn to the chat history."""
-    return {"history": [{"question": state.get("asked", state["question"]), "answer": state["answer"]}]}
+    """Save this turn to the chat history (also used to reload the chat)."""
+    return {"history": [{"question": state.get("asked", state["question"]), "answer": state["answer"],
+                         "status": status_of(state), "cards": state.get("cards") or EMPTY_CARDS,
+                         "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}]}
 
 
 def build_graph(search: Search, llm, pii=None, input_check=None, checkpointer=None):
