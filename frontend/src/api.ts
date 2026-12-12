@@ -51,8 +51,26 @@ export interface AskResponse {
   seconds: number;
 }
 
+export interface Turn {
+  question: string;
+  answer: string;
+  status: Status;
+  related_laws: LawCard[];
+  related_cases: CaseCard[];
+  more_cases: MoreCase[];
+  at: string | null;
+}
+
 // Set VITE_API_URL in production; in development Vite forwards /api
 const BASE = import.meta.env.VITE_API_URL ?? "/api";
+
+// null: the chat no longer exists on the server
+export async function loadChat(threadId: string): Promise<Turn[] | null> {
+  const res = await fetch(`${BASE}/chats/${encodeURIComponent(threadId)}`);
+  if (res.ok) return (await res.json()).turns;
+  if (res.status === 404 || res.status === 422) return null;
+  throw new Error("Could not load this chat. Please try again.");
+}
 
 export async function ask(question: string, threadId: string | null): Promise<AskResponse> {
   const res = await fetch(`${BASE}/ask`, {

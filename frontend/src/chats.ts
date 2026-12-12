@@ -1,0 +1,50 @@
+// Past chats on this browser (no accounts): ids and titles only; the turns stay on the server
+
+export interface ChatItem {
+  id: string;
+  title: string;
+  updated: string;   // ISO time
+}
+
+const LIST = "chats";
+const OPEN = "openChat";
+const MAX = 30;
+
+export function listChats(): ChatItem[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(LIST) ?? "[]");
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+
+function save(items: ChatItem[]) {
+  localStorage.setItem(LIST, JSON.stringify(items.slice(0, MAX)));
+}
+
+// New chats get the first question as title; newest first
+export function touchChat(id: string, firstQuestion: string): ChatItem[] {
+  const items = listChats();
+  const old = items.find((c) => c.id === id);
+  const title = old?.title ?? (firstQuestion.length > 60 ? firstQuestion.slice(0, 57) + "…" : firstQuestion);
+  const next = [{ id, title, updated: new Date().toISOString() }, ...items.filter((c) => c.id !== id)];
+  save(next);
+  return next;
+}
+
+export function removeChat(id: string): ChatItem[] {
+  const next = listChats().filter((c) => c.id !== id);
+  save(next);
+  if (openChat() === id) setOpenChat(null);
+  return next;
+}
+
+export function openChat(): string | null {
+  return localStorage.getItem(OPEN);
+}
+
+export function setOpenChat(id: string | null) {
+  if (id) localStorage.setItem(OPEN, id);
+  else localStorage.removeItem(OPEN);
+}
