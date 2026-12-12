@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -15,8 +16,8 @@ from citations import LEVELS, find_citations  # noqa: E402
 from terms import categories  # noqa: E402
 
 TOP_LAWS, TOP_CASES = 3, 4
-LAW_POOL = 30          # law candidates for the reranker
-CASE_POOL = 20         # case candidates per law, and for the direct search
+LAW_POOL = int(os.environ.get("LAW_POOL", 30))    # law candidates for the reranker (lower on CPU)
+CASE_POOL = int(os.environ.get("CASE_POOL", 20))  # case candidates per law, and for the direct search
 MAX_PER_DECISION = 2
 PRECEDENT_EDGE = 0.05  # binding decisions win close scores
 MIN_SCORE = 0.9        # below this best score: not covered
