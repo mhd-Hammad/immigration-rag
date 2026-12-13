@@ -19,6 +19,7 @@ TOP_LAWS, TOP_CASES = 3, 4
 LAW_POOL = int(os.environ.get("LAW_POOL", 30))    # law candidates for the reranker (lower on CPU)
 CASE_POOL = int(os.environ.get("CASE_POOL", 20))  # case candidates per law, and for the direct search
 MAX_PER_DECISION = 2
+# Reranker-scale numbers, tuned for Qwen3-Reranker; a reranker can carry its own (see components.py)
 PRECEDENT_EDGE = 0.05  # binding decisions win close scores
 MIN_SCORE = 0.9        # below this best score: not covered
 RESTATING = {"LAW", "LEGAL FRAMEWORK", "LEGAL STANDARD", "LEGAL STANDARDS", "STATUTORY FRAMEWORK", "INTRODUCTION"}
@@ -107,6 +108,9 @@ class Search:
 
     def __init__(self, client, laws_store, cases_store, reranker):
         self.client, self.laws_store, self.cases_store, self.reranker = client, laws_store, cases_store, reranker
+        self.min_score = getattr(reranker, "min_score", MIN_SCORE)
+        self.precedent_edge = getattr(reranker, "precedent_edge", PRECEDENT_EDGE)
+        self.restating_penalty = getattr(reranker, "restating_penalty", RESTATING_PENALTY)
 
     # --- helpers ---
     def scroll(self, name: str, must: list, limit: int = 256) -> list[dict]:
@@ -231,8 +235,8 @@ class Search:
         add(self.hybrid(self.cases_store, q, CASE_POOL, None), None)
 
         ranked = self.rerank(q, list(pool.values()))
-        key = lambda c: (c["score"] + (PRECEDENT_EDGE if c["authority"] in ("precedent", "adopted") else 0)
-                         - (RESTATING_PENALTY if c["section"] in RESTATING else 0))
+        key = lambda c: (c["score"] + (self.precedent_edge if c["authority"] in ("precedent", "adopted") else 0)
+                         - (self.restating_penalty if c["section"] in RESTATING else 0))
         ranked.sort(key=lambda c: -key(c))
 
         chosen, per_doc, sections = [], {}, set()
@@ -274,7 +278,7 @@ class Search:
 
     def coverage_check(self, state: State) -> State:
         best = max([x.get("score", 0.0) for x in state.get("laws", []) + state.get("cases", [])] or [0.0])
-        return {"best_score": best, "covered": bool(state.get("cited")) or best >= MIN_SCORE}
+        return {"best_score": best, "covered": bool(state.get("cited")) or best >= self.min_score}
 
     def format_sources(self, state: State) -> State:
         """Tagged sources for the prompt, and cards for the UI."""

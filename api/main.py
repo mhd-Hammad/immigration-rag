@@ -23,8 +23,9 @@ sys.path.insert(0, str(ROOT / "retrieval"))
 from graph import status_of  # noqa: E402
 
 # Optional env: DATABASE_URL (Postgres) or CHAT_DB (SQLite), ALLOWED_ORIGINS, RATE_LIMIT_PER_MIN,
-# MAX_QUESTION_CHARS, FRONTEND_DIST, LANGFUSE_PUBLIC_KEY + LANGFUSE_SECRET_KEY + LANGFUSE_HOST (tracing)
-REQUIRED_ENV = ["QDRANT_URL", "QDRANT_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"]
+# MAX_QUESTION_CHARS, FRONTEND_DIST, LANGFUSE_PUBLIC_KEY + LANGFUSE_SECRET_KEY + LANGFUSE_BASE_URL (tracing)
+REQUIRED_ENV = ["QDRANT_URL", "QDRANT_API_KEY", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN",
+                "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"]
 THREAD_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 MAX_QUESTION_CHARS = int(os.environ.get("MAX_QUESTION_CHARS", "1000"))
 
@@ -92,7 +93,7 @@ class RateLimiter:
 
 def build_real_graph():
     """Load models and connect services once at startup. Returns (graph, pii masker)."""
-    from components import QwenReranker, dense_embeddings, qdrant_client, store
+    from components import models, qdrant_client, store
     from graph import build_graph, make_llm
     from guard import PiiMasker, make_input_check, make_scope_check
     from nodes import Search
@@ -100,8 +101,8 @@ def build_real_graph():
     missing = [k for k in REQUIRED_ENV if not os.environ.get(k)]
     if missing:
         raise RuntimeError(f"missing environment variables: {', '.join(missing)}")
-    client, dense = qdrant_client(), dense_embeddings()
-    search = Search(client, store(client, "laws", dense), store(client, "cases", dense), QwenReranker())
+    client, (dense, reranker) = qdrant_client(), models()  # Cloudflare models
+    search = Search(client, store(client, "laws", dense), store(client, "cases", dense), reranker)
     llm = make_llm()
     # PII is masked before the graph, so traces and saved chats never hold the raw question
     graph = build_graph(search, llm, input_check=make_input_check(make_scope_check(llm)), checkpointer=chat_memory())
@@ -109,7 +110,7 @@ def build_real_graph():
 
 
 def tracing_on() -> bool:
-    """Langfuse tracing when its keys are set (LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, LANGFUSE_HOST)."""
+    """Langfuse tracing when its keys are set (LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, LANGFUSE_BASE_URL)."""
     return bool(os.environ.get("LANGFUSE_PUBLIC_KEY") and os.environ.get("LANGFUSE_SECRET_KEY"))
 
 
