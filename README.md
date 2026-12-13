@@ -17,7 +17,8 @@ are live facts like fees, processing times and case status.
 6. **Verify and save:** tags it was not given are removed; if the sources don't cover the question, the answer is
    labelled general background. The chat is saved to PostgreSQL.
 
-<img width="300" height="150" alt="image" src="https://github.com/user-attachments/assets/31190365-cd9b-4183-855c-9f53899b3925" />
+<img width="453" height="224" alt="Screenshot 2026-12-13 232751" src="https://github.com/user-attachments/assets/a5598342-57fb-4eaa-b65a-c2fa3dd86ec6" />
+
 
 ## What it does
 - Click a tag to read the source text, with the matching sentence highlighted.
