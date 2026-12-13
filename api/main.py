@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import re
 import sqlite3
@@ -15,12 +17,13 @@ from pathlib import Path
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "retrieval"))
-from graph import status_of  # noqa: E402
+from graph import status_of, text_of  # noqa: E402
 
 # Optional env: DATABASE_URL (Postgres) or CHAT_DB (SQLite), ALLOWED_ORIGINS, RATE_LIMIT_PER_MIN,
 # MAX_QUESTION_CHARS, FRONTEND_DIST, LANGFUSE_PUBLIC_KEY + LANGFUSE_SECRET_KEY + LANGFUSE_BASE_URL (tracing)
@@ -73,6 +76,17 @@ class Turn(BaseModel):
 class ChatResponse(BaseModel):
     thread_id: str
     turns: list[Turn]
+
+
+def response_of(out: dict, thread_id: str, started: float) -> AskResponse:
+    cards = out.get("cards") or {}
+    return AskResponse(thread_id=thread_id, answer=out["answer"], status=status_of(out),
+                       related_laws=cards.get("related_laws", []), related_cases=cards.get("related_cases", []),
+                       more_cases=cards.get("more_cases", []), seconds=round(time.time() - started, 1))
+
+
+def sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 class RateLimiter:
@@ -172,25 +186,74 @@ def create_app(graph=None, pii=None) -> FastAPI:
     def health() -> dict:
         return {"status": "ok", "ready": getattr(app.state, "graph", None) is not None}
 
-    @api.post("/ask", response_model=AskResponse)
-    async def ask(req: AskRequest, request: Request) -> AskResponse:
+    def admit(request: Request) -> None:
         client = request.client.host if request.client else "unknown"
         if not limiter.allow(client):
             raise HTTPException(status_code=429, detail="Too many questions; please wait a minute.")
+
+    def masked(question: str) -> str:
+        return app.state.pii.mask(question)[0] if app.state.pii is not None else question
+
+    @api.post("/ask", response_model=AskResponse)
+    async def ask(req: AskRequest, request: Request) -> AskResponse:
+        admit(request)
         thread_id = req.thread_id or uuid.uuid4().hex
         t = time.time()
         try:
-            question = req.question
-            if app.state.pii is not None:
-                question, _ = await run_in_threadpool(app.state.pii.mask, question)
+            question = await run_in_threadpool(masked, req.question)
             out = await run_in_threadpool(app.state.graph.invoke, {"question": question},
                                           run_config(thread_id, trace))
         except Exception as e:  # no internals in the error
             raise HTTPException(status_code=502, detail="The answer service failed; please try again.") from e
-        cards = out.get("cards") or {}
-        return AskResponse(thread_id=thread_id, answer=out["answer"], status=status_of(out),
-                           related_laws=cards.get("related_laws", []), related_cases=cards.get("related_cases", []),
-                           more_cases=cards.get("more_cases", []), seconds=round(time.time() - t, 1))
+        return response_of(out, thread_id, t)
+
+    @api.post("/ask/stream")
+    async def ask_stream(req: AskRequest, request: Request) -> StreamingResponse:
+        """Server-sent events: step (progress), token (answer words as written), done (checked answer), error."""
+        admit(request)
+        thread_id = req.thread_id or uuid.uuid4().hex
+        loop, queue = asyncio.get_running_loop(), asyncio.Queue()
+
+        def put(event: str, data: dict | None) -> None:
+            loop.call_soon_threadsafe(queue.put_nowait, (event, data))
+
+        def work() -> None:  # sync graph and checkpointer, so it runs in a thread
+            t = time.time()
+            try:
+                inp, config = {"question": masked(req.question)}, run_config(thread_id, trace)
+                out: dict = {}
+                for mode, chunk in app.state.graph.stream(inp, config, stream_mode=["updates", "messages", "values"]):
+                    if mode == "values":
+                        out = chunk  # full state after each step; the last one is the result
+                    elif mode == "messages":
+                        msg, meta = chunk
+                        if meta.get("langgraph_node") == "generate" and (text := text_of(msg)):
+                            put("token", {"text": text})
+                    else:
+                        for node, update in chunk.items():
+                            info = {"node": node}
+                            for k in ("covered", "needs_general"):
+                                if isinstance(update, dict) and k in update:
+                                    info[k] = update[k]
+                            put("step", info)
+                put("done", response_of(out, thread_id, t).model_dump())
+            except Exception:  # no internals in the error
+                put("error", {"detail": "The answer service failed; please try again."})
+            finally:
+                put("end", None)
+
+        async def events():
+            worker = loop.run_in_executor(None, work)
+            yield sse("step", {"node": "start", "thread_id": thread_id})
+            while True:
+                event, data = await queue.get()
+                if event == "end":
+                    break
+                yield sse(event, data)
+            await worker
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     @api.get("/chats/{thread_id}", response_model=ChatResponse)
     async def chat(thread_id: str) -> ChatResponse:

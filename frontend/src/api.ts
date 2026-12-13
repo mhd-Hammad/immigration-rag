@@ -12,6 +12,9 @@ export interface LawCard {
   heading?: string;
   summary?: string;
   used_in_answer?: boolean;
+  text?: string;                                  // full clause, as the model saw it
+  subclauses?: string[];
+  parents?: { label: string; text: string }[];
 }
 
 export interface VersionNote {
@@ -32,6 +35,8 @@ export interface CaseCard {
   url: string;
   version_notes: VersionNote[];
   used_in_answer?: boolean;
+  text?: string;                                  // full passage, as the model saw it
+  conclusion?: string;
 }
 
 export interface MoreCase {
@@ -72,14 +77,46 @@ export async function loadChat(threadId: string): Promise<Turn[] | null> {
   throw new Error("Could not load this chat. Please try again.");
 }
 
-export async function ask(question: string, threadId: string | null): Promise<AskResponse> {
-  const res = await fetch(`${BASE}/ask`, {
+function httpError(status: number): Error {
+  if (status === 429) return new Error("Too many questions in a minute. Please wait a moment and try again.");
+  if (status === 422) return new Error("Please write a full question (3 to 1,000 characters).");
+  return new Error("The answer service is not available right now. Please try again.");
+}
+
+export interface Step {
+  node: string;
+  covered?: boolean;
+  needs_general?: boolean;
+}
+
+// Answer as it is written: onStep (progress), onToken (draft words); resolves with the checked answer
+export async function askStream(question: string, threadId: string | null,
+                                onStep: (s: Step) => void, onToken: (t: string) => void): Promise<AskResponse> {
+  const res = await fetch(`${BASE}/ask/stream`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
     body: JSON.stringify({ question, thread_id: threadId }),
   });
-  if (res.ok) return res.json();
-  if (res.status === 429) throw new Error("Too many questions in a minute. Please wait a moment and try again.");
-  if (res.status === 422) throw new Error("Please write a full question (3 to 1,000 characters).");
-  throw new Error("The answer service is not available right now. Please try again.");
+  if (!res.ok || !res.body) throw httpError(res.status);
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += value;
+    let cut: number;
+    while ((cut = buf.indexOf("\n\n")) >= 0) {  // one event per blank line
+      const raw = buf.slice(0, cut);
+      buf = buf.slice(cut + 2);
+      const event = raw.match(/^event: (.*)$/m)?.[1];
+      const data = raw.match(/^data: (.*)$/m)?.[1];
+      if (!event || data === undefined) continue;
+      const d = JSON.parse(data);
+      if (event === "step") onStep(d);
+      else if (event === "token") onToken(d.text);
+      else if (event === "done") return d as AskResponse;
+      else if (event === "error") throw new Error(d.detail);
+    }
+  }
+  throw new Error("The answer was cut off. Please try again.");
 }

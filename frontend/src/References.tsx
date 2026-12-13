@@ -1,5 +1,67 @@
 // References panel: sources of the selected answer
+import { useEffect, useState } from "react";
 import type { CaseCard, LawCard, MoreCase, Status } from "./api";
+import { citing, matches, sentences } from "./match";
+
+export interface OpenTag { tag: string; at: number }   // "at" lets the same tag reopen a closed card
+
+interface Part { label?: string; text: string; main?: boolean }
+
+// Full source text; the main part's sentences that the answer relies on are marked
+function FullText({ tag, parts, answer, open, onToggle }:
+                  { tag: string; parts: Part[]; answer?: string; open: boolean; onToggle: () => void }) {
+  if (!parts.some((p) => p.text)) return null;
+  const cited = answer ? citing(answer, tag) : [];
+  return (
+    <div className="full">
+      <button className="full-btn" onClick={onToggle} aria-expanded={open}>
+        {open ? "Hide full text" : "Read full text"}
+      </button>
+      {open && (
+        <div className="full-text">
+          {parts.filter((p) => p.text).map((p, k) => {
+            const sents = sentences(p.text);
+            const hit = p.main ? matches(sents, cited) : new Set<number>();
+            return (
+              <div key={k} className={p.main ? "part main" : "part"}>
+                {p.label && <div className="part-label">{p.label}</div>}
+                <p>{sents.map((s, i) => hit.has(i)
+                  ? <mark key={i} title="Matches the answer">{s} </mark>
+                  : <span key={i}>{s} </span>)}</p>
+              </div>
+            );
+          })}
+          {cited.length > 0 && <div className="full-note">Highlighted: closest match to the answer's sentences citing {tag}.</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function useOpen(tag: string, openTag: OpenTag | null) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => { if (openTag?.tag === tag) setOpen(true); }, [openTag, tag]);
+  return [open, () => setOpen((o) => !o)] as const;
+}
+
+function LawFull({ l, answer, openTag }: { l: LawCard; answer?: string; openTag: OpenTag | null }) {
+  const [open, toggle] = useOpen(l.tag, openTag);
+  const parts: Part[] = [
+    ...(l.parents ?? []).map((p) => ({ label: `Context: ${p.label}`, text: p.text })),
+    { label: l.label, text: l.text ?? "", main: true },
+    ...(l.subclauses ?? []).map((s) => ({ label: "Sub-clause", text: s, main: true })),
+  ];
+  return <FullText tag={l.tag} parts={parts} answer={answer} open={open} onToggle={toggle} />;
+}
+
+function CaseFull({ c, answer, openTag }: { c: CaseCard; answer?: string; openTag: OpenTag | null }) {
+  const [open, toggle] = useOpen(c.tag, openTag);
+  const parts: Part[] = [
+    { label: c.section ? `Passage (${c.section.toLowerCase()})` : "Passage", text: c.text ?? "", main: true },
+    { label: "Conclusion", text: c.conclusion ?? "" },
+  ];
+  return <FullText tag={c.tag} parts={parts} answer={answer} open={open} onToggle={toggle} />;
+}
 
 const AUTHORITY: Record<string, string> = { regulation: "Regulation", statute: "Statute (INA)", policy: "USCIS Policy Manual" };
 
@@ -28,7 +90,10 @@ const Gavel = () => (
   </svg>
 );
 
-interface Props { laws: LawCard[]; cases: CaseCard[]; more: MoreCase[]; status?: Status; forQuestion?: string }
+interface Props {
+  laws: LawCard[]; cases: CaseCard[]; more: MoreCase[]; status?: Status; forQuestion?: string;
+  answer?: string; openTag: OpenTag | null;
+}
 
 const NO_SOURCES: Partial<Record<Status, [string, string]>> = {
   general: ["No sources for this answer.", "It is general background and is not verified against our legal texts."],
@@ -37,7 +102,7 @@ const NO_SOURCES: Partial<Record<Status, [string, string]>> = {
   no_citation: ["No sources.", "The sources found did not answer this question."],
 };
 
-export default function References({ laws, cases, more, status, forQuestion }: Props) {
+export default function References({ laws, cases, more, status, forQuestion, answer, openTag }: Props) {
   const empty = status ? NO_SOURCES[status] : undefined;
   return (
     <aside className="refs">
@@ -59,6 +124,7 @@ export default function References({ laws, cases, more, status, forQuestion }: P
               {l.heading && <div className="ref-sub">{l.heading}</div>}
               {l.summary && <p className="ref-text">{l.summary}</p>}
               <div className="ref-meta">{AUTHORITY[l.authority] ?? l.authority} · current as of {l.last_updated}</div>
+              <LawFull key={`${forQuestion}-${l.tag}`} l={l} answer={answer} openTag={openTag} />
             </div>
           ))}
         </section>
@@ -84,6 +150,7 @@ export default function References({ laws, cases, more, status, forQuestion }: P
                   Applied the {n.text_as_of} wording of a regulation that has since {n.status === "removed" ? "been removed" : "changed"}.
                 </div>
               ))}
+              <CaseFull key={`${forQuestion}-${c.tag}`} c={c} answer={answer} openTag={openTag} />
             </div>
           ))}
           {more.length > 0 && (

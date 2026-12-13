@@ -90,6 +90,11 @@ def order_key(rid: str) -> list[int]:
     return key
 
 
+def plain(text: str) -> str:
+    """Text for display: no markdown emphasis marks."""
+    return re.sub(r"[*_]", "", text or "").strip()
+
+
 def body(text: str) -> str:
     """Chunk text without its header line."""
     return text.split("\n\n", 1)[-1]
@@ -303,10 +308,15 @@ class Search:
             blocks.append(f"[{tag}] {l['label']} · {l['authority']} · current as of {l['last_updated']}\n"
                           + "\n".join(parts))
             heading = re.sub(r"^\([^)]*\)\s*", "", (l.get("heading_path") or [""])[-1])
-            words = re.sub(r"[*_]", "", body(l["text"])).split()
+            words = plain(body(l["text"])).split()
             law_cards.append({"tag": tag, "label": l["label"], "authority": l["authority"],
                               "last_updated": l["last_updated"], "url": l["url"], "cited_in_question": l["cited"],
-                              "heading": heading, "summary": " ".join(words[:CARD_WORDS]) + (" …" if len(words) > CARD_WORDS else "")})
+                              "heading": heading, "summary": " ".join(words[:CARD_WORDS]) + (" …" if len(words) > CARD_WORDS else ""),
+                              # the exact text the model saw, for "Read full text"
+                              "text": plain(body(l["text"])),
+                              "subclauses": [plain(body(s["text"])) for s in l["subclauses"]],
+                              "parents": [{"label": p["label"], "text": plain(body(p["text"]))}
+                                          for p in reversed(l["parents"]) if p["rule_id"] not in law_tag]})
         tags = {c["chunk_id"]: f"C{i}" for i, c in enumerate(cases, 1)}  # C1 = best
         for c in reversed(cases):  # strongest case last
             tag = tags[c["chunk_id"]]
@@ -328,7 +338,8 @@ class Search:
                                "weight": WEIGHT.get(c["authority"], c["authority"]), "outcome": c["outcome"],
                                "categories": c["categories"], "applies_to": [label[r] for r in c["applies_to"]],
                                "quote": quote, "section": c["section"], "url": c["url"],
-                               "version_notes": c.get("version_notes", [])})
+                               "version_notes": c.get("version_notes", []),
+                               "text": plain(body(c["text"])), "conclusion": plain(c["conclusion"])})
         more = [{"citation": c["citation"], "weight": WEIGHT.get(c["authority"], c["authority"]),
                  "outcome": c["outcome"], "url": c["url"]} for c in state.get("more_cases", [])]
         return {"sources": "\n\n".join(blocks),

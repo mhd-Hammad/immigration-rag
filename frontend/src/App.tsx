@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { ask, loadChat, type AskResponse } from "./api";
-import { listChats, openChat, removeChat, setOpenChat, touchChat, type ChatItem } from "./chats";
+import { askStream, loadChat, type AskResponse, type Step } from "./api";
+import { listChats, openChat, removeChat, renameChat, setOpenChat, touchChat, type ChatItem } from "./chats";
 import Answer from "./Answer";
-import References, { flashRef } from "./References";
+import References, { flashRef, type OpenTag } from "./References";
 
 type Message =
   | { role: "user"; text: string; time: string }
@@ -23,6 +23,24 @@ const NOTICE: Record<string, string> = {
   out_of_scope: "Outside what this tool covers",
   no_citation: "Not answered from our sources",
 };
+
+// What the server is doing after each finished step
+function stepLabel(s: Step): string | null {
+  switch (s.node) {
+    case "start": return "Reading your question…";
+    case "rewrite": return "Checking the question…";
+    case "check_input": case "read_citations": return "Searching laws…";
+    case "search_laws": return "Adding related clauses…";
+    case "add_parents": return "Searching cases…";
+    case "search_cases": return "Checking our sources cover it…";
+    case "coverage_check": return s.covered ? "Writing the answer…" : "Writing general background…";
+    case "format_sources": return "Writing the answer…";
+    case "generate": return "Checking citations…";
+    case "check_tags": return s.needs_general ? "Writing general background…" : "Finishing…";
+    case "general": case "refuse": return "Finishing…";
+    default: return null;
+  }
+}
 
 // Already shown by the label, so not repeated
 const GENERAL_LEAD = /^Our sources do not cover this question directly\.[^\n]*\n*/;
@@ -47,13 +65,16 @@ export default function App() {
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [live, setLive] = useState<{ label: string; text: string } | null>(null);  // answer being written
+  const [openTag, setOpenTag] = useState<OpenTag | null>(null);                   // card opened by a tag click
   const [chats, setChats] = useState<ChatItem[]>(listChats);
+  const [editing, setEditing] = useState<{ id: string; name: string } | null>(null);  // chat being renamed
   const [sideOpen, setSideOpen] = useState(() => localStorage.getItem("sideOpen") === "1");  // closed by default
   const bottom = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     bottom.current?.scrollIntoView({ behavior: "smooth" });  // must not return its Promise
-  }, [messages, busy]);
+  }, [messages, busy, live?.text]);
 
   useEffect(() => {  // reopen the last chat after a page refresh
     const id = openChat();
@@ -97,8 +118,15 @@ export default function App() {
     setInput("");
     setMessages((m) => [...m, { role: "user", text: q, time: now() }]);
     setBusy(true);
+    setLive({ label: "Reading your question…", text: "" });
     try {
-      const data = await ask(q, threadId);
+      const data = await askStream(q, threadId,
+        (s) => {
+          const label = stepLabel(s);
+          if (label) setLive((l) => ({ label, text: s.needs_general ? "" : l?.text ?? "" }));  // drop an uncited draft
+        },
+        (t) => setLive((l) => ({ label: l?.label ?? "", text: (l?.text ?? "") + t })));
+      setOpenTag(null);
       setThreadId(data.thread_id);
       setOpenChat(data.thread_id);
       setChats(touchChat(data.thread_id, first && first.role === "user" ? first.text : q));
@@ -110,6 +138,7 @@ export default function App() {
       setMessages((m) => [...m, { role: "error", text: (e as Error).message, time: now() }]);
     } finally {
       setBusy(false);
+      setLive(null);
     }
   }
 
@@ -117,6 +146,7 @@ export default function App() {
     setMessages([]);
     setThreadId(null);
     setActive(null);
+    setOpenTag(null);
     setOpenChat(null);
   }
 
@@ -125,6 +155,11 @@ export default function App() {
       localStorage.setItem("sideOpen", o ? "0" : "1");
       return !o;
     });
+  }
+
+  function saveName() {
+    if (editing) setChats(renameChat(editing.id, editing.name));
+    setEditing(null);
   }
 
   function forget(id: string) {
@@ -155,11 +190,29 @@ export default function App() {
         <ul>
           {chats.map((c) => (
             <li key={c.id} className={c.id === threadId ? "on" : ""}>
-              <button className="chat-link" onClick={() => open(c.id)} disabled={busy || loading} title={c.title}>
-                <span className="chat-title">{c.title}</span>
-                <span className="chat-when">{when(c.updated)}</span>
-              </button>
-              <button className="chat-x" onClick={() => forget(c.id)} aria-label="Remove from list" title="Remove from list">×</button>
+              {editing?.id === c.id ? (
+                <input className="chat-rename" value={editing.name} autoFocus maxLength={80} aria-label="Chat name"
+                       onChange={(e) => setEditing({ id: c.id, name: e.target.value })}
+                       onFocus={(e) => e.target.select()}
+                       onBlur={saveName}
+                       onKeyDown={(e) => {
+                         if (e.key === "Enter") saveName();
+                         if (e.key === "Escape") setEditing(null);
+                       }} />
+              ) : (
+                <>
+                  <button className="chat-link" onClick={() => open(c.id)} disabled={busy || loading} title={c.title}
+                          onDoubleClick={() => setEditing({ id: c.id, name: c.title })}>
+                    <span className="chat-title">{c.title}</span>
+                    <span className="chat-when">{when(c.updated)}</span>
+                  </button>
+                  <button className="chat-x" onClick={() => setEditing({ id: c.id, name: c.title })}
+                          aria-label="Rename chat" title="Rename">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17.2V21h3.8L17.8 9.9l-3.8-3.8L3 17.2Zm17.7-10.3a1 1 0 0 0 0-1.4l-2.2-2.2a1 1 0 0 0-1.4 0l-1.7 1.7 3.8 3.8 1.5-1.9Z" /></svg>
+                  </button>
+                  <button className="chat-x" onClick={() => forget(c.id)} aria-label="Remove from list" title="Remove from list">×</button>
+                </>
+              )}
             </li>
           ))}
         </ul>
@@ -202,16 +255,17 @@ export default function App() {
               return <div key={i} className="row"><div className="bubble error">{m.text}</div></div>;
             const d = m.data;
             return (
-              <div key={i} className={`row bot${active === i ? " selected" : ""}`} onClick={() => setActive(i)}>
+              <div key={i} className={`row bot${active === i ? " selected" : ""}`}
+                   onClick={() => { if (active !== i) { setActive(i); setOpenTag(null); } }}>
                 <Bot />
                 <div className="bubble assistant">
                   <div className="name">Immigration Law Assistant<span className="time">{m.time}{d.seconds ? ` · ${d.seconds}s` : ""}</span></div>
                   {NOTICE[d.status] && <div className={`notice ${d.status}`}>{NOTICE[d.status]}</div>}
                   <Answer text={d.status === "general" ? d.answer.replace(GENERAL_LEAD, "") : d.answer}
-                          onTag={(tag) => { setActive(i); flashRef(tag); }} />
+                          onTag={(tag) => { setActive(i); setOpenTag({ tag, at: Date.now() }); flashRef(tag); }} />
                   {(d.related_laws.length > 0 || d.related_cases.length > 0) && (
                     <button className={`sources-btn${active === i ? " on" : ""}`}
-                            onClick={(e) => { e.stopPropagation(); setActive(i); }}>
+                            onClick={(e) => { e.stopPropagation(); setActive(i); setOpenTag(null); }}>
                       {active === i ? "Showing sources" : "Show sources"} ({d.related_laws.length} law{d.related_laws.length === 1 ? "" : "s"},{" "}
                       {d.related_cases.length} case{d.related_cases.length === 1 ? "" : "s"})
                     </button>
@@ -220,10 +274,13 @@ export default function App() {
               </div>
             );
           })}
-          {busy && (
+          {busy && live && (
             <div className="row bot">
               <Bot />
-              <div className="bubble assistant thinking">Searching laws and cases…</div>
+              <div className="bubble assistant">
+                <div className="live-step"><span className="dot" />{live.label}</div>
+                {live.text && <Answer text={live.text} onTag={() => {}} />}
+              </div>
             </div>
           )}
           <div ref={bottom} />
@@ -244,7 +301,8 @@ export default function App() {
       </div>
 
       <References laws={refs?.related_laws ?? []} cases={refs?.related_cases ?? []} more={refs?.more_cases ?? []}
-                  status={refs?.status} forQuestion={refs ? forQuestion : undefined} />
+                  status={refs?.status} forQuestion={refs ? forQuestion : undefined}
+                  answer={refs?.answer} openTag={openTag} />
     </div>
   );
 }

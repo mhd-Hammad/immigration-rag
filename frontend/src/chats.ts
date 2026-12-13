@@ -33,6 +33,14 @@ export function touchChat(id: string, firstQuestion: string): ChatItem[] {
   return next;
 }
 
+// Keeps its place in the list; an empty name keeps the old title
+export function renameChat(id: string, title: string): ChatItem[] {
+  const name = title.trim().slice(0, 80);
+  const next = listChats().map((c) => (c.id === id && name ? { ...c, title: name } : c));
+  save(next);
+  return next;
+}
+
 export function removeChat(id: string): ChatItem[] {
   const next = listChats().filter((c) => c.id !== id);
   save(next);
