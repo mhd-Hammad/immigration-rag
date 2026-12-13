@@ -26,10 +26,8 @@ qdrant_storage/
 *.sqlite
 *.db
 
-# Docs: only the diagrams are shared
-docs/*
-!docs/*.drawio
-!docs/*.png
+# Docs: kept locally, not in the repo
+docs/
 
 # Local tests and notebooks
 dev/
