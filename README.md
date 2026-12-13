@@ -83,7 +83,8 @@ Run from the project root with the virtual environment's Python:
 
 Shared modules used by the cleaners: `citations.py` (reads citations into standard IDs), `terms.py`
 (categories, forms, keywords), `internal_refs.py` (cross-references inside laws), `linking.py` (matches case
-citations to law records). Install dependencies with `pip install -r requirements.txt`.
+citations to law records). Install dependencies with `pip install -r requirements-pipeline.txt`
+(the server alone needs only `requirements.txt`).
 
 ## Processing status
 
