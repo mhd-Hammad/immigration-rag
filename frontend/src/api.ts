@@ -69,9 +69,44 @@ export interface Turn {
 // Set VITE_API_URL in production; in development Vite forwards /api
 const BASE = import.meta.env.VITE_API_URL ?? "/api";
 
+const WAIT_MS = 180_000;  // how long to wait for the server to finish starting
+const RETRY_MS = 3_000;
+
+// The server is still starting: our 503, or the host's own 502/504 page (not our JSON error)
+function starting(res: Response): boolean {
+  if (res.status === 503 || res.status === 504) return true;
+  return res.status === 502 && !(res.headers.get("content-type") ?? "").includes("application/json");
+}
+
+// fetch, but wait and retry while the server is starting; onWaiting is called once when waiting begins
+async function fetchWhenReady(url: string, init?: RequestInit, onWaiting?: () => void): Promise<Response> {
+  const end = Date.now() + WAIT_MS;
+  let told = false;
+  for (;;) {
+    let res: Response | null = null;
+    try {
+      res = await fetch(url, init);
+      if (!starting(res)) return res;
+    } catch (e) {  // network error while the server restarts
+      if (Date.now() > end) throw e;
+    }
+    if (Date.now() > end) {
+      if (res) return res;
+      throw new Error("The assistant did not start in time. Please try again.");
+    }
+    if (!told) { onWaiting?.(); told = true; }
+    await new Promise((r) => setTimeout(r, RETRY_MS));
+  }
+}
+
+// Opening the page doesn't reach the server (the host serves the page), so ping it to start waking up
+export function wake(): void {
+  fetch(`${BASE}/health`).catch(() => {});
+}
+
 // null: the chat no longer exists on the server
 export async function loadChat(threadId: string): Promise<Turn[] | null> {
-  const res = await fetch(`${BASE}/chats/${encodeURIComponent(threadId)}`);
+  const res = await fetchWhenReady(`${BASE}/chats/${encodeURIComponent(threadId)}`);
   if (res.ok) return (await res.json()).turns;
   if (res.status === 404 || res.status === 422) return null;
   throw new Error("Could not load this chat. Please try again.");
@@ -92,11 +127,11 @@ export interface Step {
 // Answer as it is written: onStep (progress), onToken (draft words); resolves with the checked answer
 export async function askStream(question: string, threadId: string | null,
                                 onStep: (s: Step) => void, onToken: (t: string) => void): Promise<AskResponse> {
-  const res = await fetch(`${BASE}/ask/stream`, {
+  const res = await fetchWhenReady(`${BASE}/ask/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
     body: JSON.stringify({ question, thread_id: threadId }),
-  });
+  }, () => onStep({ node: "waking" }));
   if (!res.ok || !res.body) throw httpError(res.status);
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let buf = "";

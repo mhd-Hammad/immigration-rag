@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { askStream, loadChat, type AskResponse, type Step } from "./api";
+import { askStream, loadChat, wake, type AskResponse, type Step } from "./api";
 import { listChats, openChat, removeChat, renameChat, setOpenChat, touchChat, type ChatItem } from "./chats";
 import Answer from "./Answer";
 import References, { flashRef, type OpenTag } from "./References";
@@ -27,6 +27,7 @@ const NOTICE: Record<string, string> = {
 // What the server is doing after each finished step
 function stepLabel(s: Step): string | null {
   switch (s.node) {
+    case "waking": return "Starting the assistant… (can take up to a minute after a quiet period)";
     case "start": return "Reading your question…";
     case "rewrite": return "Checking the question…";
     case "check_input": case "read_citations": return "Searching laws…";
@@ -76,7 +77,8 @@ export default function App() {
     bottom.current?.scrollIntoView({ behavior: "smooth" });  // must not return its Promise
   }, [messages, busy, live?.text]);
 
-  useEffect(() => {  // reopen the last chat after a page refresh
+  useEffect(() => {  // wake the server, and reopen the last chat after a page refresh
+    wake();
     const id = openChat();
     if (id) void open(id);
   }, []);

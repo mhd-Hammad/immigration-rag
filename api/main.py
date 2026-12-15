@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 import uuid
 from collections import defaultdict, deque
@@ -17,7 +19,7 @@ from pathlib import Path
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
@@ -30,6 +32,7 @@ from graph import status_of, text_of  # noqa: E402
 REQUIRED_ENV = ["QDRANT_URL", "QDRANT_API_KEY", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN",
                 "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"]
 THREAD_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+log = logging.getLogger("uvicorn.error")
 MAX_QUESTION_CHARS = int(os.environ.get("MAX_QUESTION_CHARS", "1000"))
 
 
@@ -165,10 +168,17 @@ def create_app(graph=None, pii=None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        if graph is not None:
-            app.state.graph, app.state.pii = graph, pii
-        else:
-            app.state.graph, app.state.pii = await run_in_threadpool(build_real_graph)
+        app.state.graph, app.state.pii, app.state.failed = graph, pii, False
+        if graph is None:  # load in the background, so the server answers right away while it starts
+            def load() -> None:
+                try:
+                    g, p = build_real_graph()
+                    app.state.pii, app.state.graph = p, g  # graph last: it marks the app ready
+                    log.info("ready")
+                except Exception:
+                    app.state.failed = True
+                    log.exception("startup failed")
+            threading.Thread(target=load, name="startup", daemon=True).start()
         yield
         if trace:  # send queued traces before exit
             from langfuse import get_client
@@ -183,8 +193,18 @@ def create_app(graph=None, pii=None) -> FastAPI:
     api = APIRouter()
 
     @api.get("/health")
-    def health() -> dict:
-        return {"status": "ok", "ready": getattr(app.state, "graph", None) is not None}
+    def health() -> JSONResponse:
+        """200 while starting (the host sees the server is up), 503 only if startup failed."""
+        if getattr(app.state, "graph", None) is not None:
+            return JSONResponse({"status": "ok", "ready": True})
+        failed = getattr(app.state, "failed", False)
+        return JSONResponse({"status": "failed" if failed else "starting", "ready": False},
+                            status_code=503 if failed else 200)
+
+    def require_ready() -> None:
+        if getattr(app.state, "graph", None) is None:
+            raise HTTPException(status_code=503, detail="The assistant is starting up; please try again shortly.",
+                                headers={"Retry-After": "5"})
 
     def admit(request: Request) -> None:
         client = request.client.host if request.client else "unknown"
@@ -196,6 +216,7 @@ def create_app(graph=None, pii=None) -> FastAPI:
 
     @api.post("/ask", response_model=AskResponse)
     async def ask(req: AskRequest, request: Request) -> AskResponse:
+        require_ready()  # before the rate limit, so waiting for startup doesn't use it up
         admit(request)
         thread_id = req.thread_id or uuid.uuid4().hex
         t = time.time()
@@ -210,6 +231,7 @@ def create_app(graph=None, pii=None) -> FastAPI:
     @api.post("/ask/stream")
     async def ask_stream(req: AskRequest, request: Request) -> StreamingResponse:
         """Server-sent events: step (progress), token (answer words as written), done (checked answer), error."""
+        require_ready()
         admit(request)
         thread_id = req.thread_id or uuid.uuid4().hex
         loop, queue = asyncio.get_running_loop(), asyncio.Queue()
@@ -258,6 +280,7 @@ def create_app(graph=None, pii=None) -> FastAPI:
     @api.get("/chats/{thread_id}", response_model=ChatResponse)
     async def chat(thread_id: str) -> ChatResponse:
         """Reload a saved chat. The thread_id is random, so only its holder can read it."""
+        require_ready()
         if not THREAD_ID.match(thread_id):
             raise HTTPException(status_code=422, detail="bad thread_id")
         try:
