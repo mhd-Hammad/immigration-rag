@@ -48,11 +48,15 @@ export function removeChat(id: string): ChatItem[] {
   return next;
 }
 
+// The open chat is per tab (sessionStorage): a new tab starts a new chat, a refresh keeps the same one.
+// The chat list above stays shared by all tabs (localStorage).
+localStorage.removeItem(OPEN);  // older versions kept it shared
+
 export function openChat(): string | null {
-  return localStorage.getItem(OPEN);
+  return sessionStorage.getItem(OPEN);
 }
 
 export function setOpenChat(id: string | null) {
-  if (id) localStorage.setItem(OPEN, id);
-  else localStorage.removeItem(OPEN);
+  if (id) sessionStorage.setItem(OPEN, id);
+  else sessionStorage.removeItem(OPEN);
 }
